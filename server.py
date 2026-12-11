@@ -88,6 +88,8 @@ def api_bootstrap(ctx):
         "settings": today["settings"],
         "checkins": today["checkins"],
         "server_time": server_time(),
+        "sync_mode": "poll" if os.environ.get("VERCEL") else "sse",
+        "storage": ctx.db.backend,
     }
 
 
@@ -197,9 +199,9 @@ ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in
 
 
 class Context:
-    def __init__(self, server, query, body):
-        self.db = server.db
-        self.publish = server.broker.publish
+    def __init__(self, db, broker, query, body):
+        self.db = db
+        self.publish = broker.publish
         self.query = query
         self.body = body
 
@@ -236,12 +238,18 @@ class Handler(BaseHTTPRequestHandler):
         if not os.environ.get("SELAHPLAN_QUIET"):
             super().log_message(fmt, *args)
 
+    def _get_db(self):
+        return self.server.db
+
+    def _get_broker(self):
+        return self.server.broker
+
     def _dispatch(self):
         try:
             url = urlsplit(self.path)
             raw = self._read_body()
             if url.path == "/healthz" and self.command in ("GET", "HEAD"):
-                self._send_json(200, {"ok": True})
+                self._send_json(200, {"ok": True, "storage": self._get_db().backend})
             elif url.path == "/api/events" and self.command == "GET":
                 self._serve_events()
             elif url.path == "/api" or url.path.startswith("/api/"):
@@ -275,7 +283,9 @@ class Handler(BaseHTTPRequestHandler):
     def _check_origin(self):
         # 로그인이 없는 로컬 서버이므로, 다른 사이트(교차 출처·DNS 리바인딩)가 브라우저를 통해 쓰는 것을 막는다.
         host = (self.headers.get("Host") or "").strip().lower()
-        if self.server.server_address[0] in ("127.0.0.1", "localhost", "::1"):
+        if (not os.environ.get("VERCEL")
+                and isinstance(self.server, SelahPlanServer)
+                and self.server.server_address[0] in ("127.0.0.1", "localhost", "::1")):
             try:
                 hostname = urlsplit("http://" + host).hostname or ""
             except ValueError:
@@ -306,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(body, dict):
                         raise HTTPError(400, "JSON 객체를 보내 주세요.")
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
-            context = Context(self.server, query, body)
+            context = Context(self._get_db(), self._get_broker(), query, body)
             status, payload = handler(context, *map(int, match.groups()))
             self._send_json(status, payload)
             return
@@ -325,7 +335,17 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _serve_events(self):
-        subscription = self.server.broker.subscribe()
+        if os.environ.get("VERCEL"):
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(format_event("mode", {"sync_mode": "poll", "server_time": server_time()}))
+            self.wfile.flush()
+            return
+        subscription = self._get_broker().subscribe()
         self.close_connection = True
         try:
             self.send_response(200)
@@ -346,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(message)
                 self.wfile.flush()
         finally:
-            self.server.broker.unsubscribe(subscription)
+            self._get_broker().unsubscribe(subscription)
 
     def _send_json(self, status, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

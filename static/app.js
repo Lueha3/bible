@@ -121,6 +121,7 @@ async function refresh() {
   });
   Object.assign(state, {
     members: data.members, devotional: data.devotional, calendar: data.calendar, settings: data.settings,
+    syncMode: data.sync_mode || state.syncMode || 'sse',
   });
   if (!me()) state.memberId = data.members[0]?.id ?? null;
   if (!state.year) goToday();
@@ -715,8 +716,32 @@ function setOnline(online) {
 
 let source;
 let lastSignal = 0;
+let pollTimer;
+
+async function pollTick() {
+  if (document.hidden) return;
+  if (document.activeElement?.matches?.('input, textarea, select')) return;
+  try {
+    await refresh();
+    setOnline(true);
+  } catch {
+    setOnline(false);
+  }
+}
+
+function startPolling() {
+  source?.close();
+  source = null;
+  setOnline(true);
+  clearInterval(pollTimer);
+  pollTimer = setInterval(pollTick, 5000);
+}
 
 function connect() {
+  if (state.syncMode === 'poll') {
+    startPolling();
+    return;
+  }
   source?.close();
   source = new EventSource('/api/events');
   lastSignal = Date.now();
@@ -728,6 +753,7 @@ function connect() {
 
   // 연결될 때마다 전체를 다시 읽어 끊긴 동안의 변경을 채운다.
   on('connected', data => { syncClock(data.server_time); setOnline(true); refresh().catch(() => {}); });
+  on('mode', data => { if (data.sync_mode === 'poll') { state.syncMode = 'poll'; startPolling(); } });
   on('heartbeat', data => syncClock(data.server_time));
   on('item_created', itemChanged);
   on('item_updated', itemChanged);
@@ -749,8 +775,13 @@ function connect() {
   };
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.ready && state.syncMode === 'poll') pollTick();
+});
+
 // 절전에서 깨어나는 등 조용히 끊긴 연결은 20초 heartbeat가 멈춘 것으로 찾아낸다.
 setInterval(() => {
+  if (state.syncMode === 'poll') return;
   if (source?.readyState === EventSource.OPEN && Date.now() - lastSignal > 50000) { setOnline(false); connect(); }
 }, 10000);
 

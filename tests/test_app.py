@@ -297,7 +297,7 @@ class HttpTest(ServerCase):
         self.assertEqual((status, body), (200, b""))
         status, body, _ = self.raw("GET", "/healthz")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body.decode("utf-8")), {"ok": True})
+        self.assertEqual(json.loads(body.decode("utf-8")), {"ok": True, "storage": "sqlite"})
         self.assertEqual(self.raw("HEAD", "/healthz")[0], 200)
 
     def test_path_traversal_is_blocked(self):
@@ -444,6 +444,78 @@ class AlarmScriptTest(unittest.TestCase):
         self.assertEqual(received, [{"text": "잠언 1:7"}])
         with self.assertRaises(ValueError):
             proverbs_alarm.send_webhook("file:///etc/passwd", "x")
+
+
+class VercelAndPostgresTest(unittest.TestCase):
+    def test_sql_translation_and_url_detection(self):
+        from app import db as db_mod
+        self.assertEqual(
+            db_mod._translate_sql_to_pg("SELECT * FROM items WHERE a = ? AND b LIKE '%?%' AND c = ?"),
+            "SELECT * FROM items WHERE a = %s AND b LIKE '%?%' AND c = %s",
+        )
+        self.assertEqual(
+            db_mod._translate_sql_to_pg("SELECT 10 % 3, ?"),
+            "SELECT 10 %% 3, %s",
+        )
+        self.assertEqual(
+            db_mod._normalize_pg_url("postgres://user:pw@ep.neon.tech/neondb?sslmode=require"),
+            "postgresql://user:pw@ep.neon.tech/neondb?sslmode=require",
+        )
+        with mock.patch.dict(os.environ, {"DATABASE_URL": "postgresql://u:p@host/db"}, clear=False):
+            self.assertEqual(db_mod._detect_postgres_url(), "postgresql://u:p@host/db")
+            self.assertIsNone(db_mod._detect_postgres_url("/tmp/explicit.db"))
+
+    def test_vercel_handler_poll_mode_and_origin(self):
+        from api import index as vercel_api
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "vercel.db")
+            test_db = Database(db_path)
+            with mock.patch.dict(os.environ, {"VERCEL": "1"}, clear=False), \
+                 mock.patch.object(vercel_api, "_DB_INSTANCE", test_db):
+                srv = HTTPServer(("127.0.0.1", 0), vercel_api.handler)
+                self.addCleanup(srv.server_close)
+                thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                thread.start()
+                self.addCleanup(srv.shutdown)
+
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+                self.addCleanup(conn.close)
+
+                conn.request("GET", "/healthz", headers={"Host": "selahplan.vercel.app"})
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(json.loads(res.read().decode()), {"ok": True, "storage": "sqlite"})
+
+                conn.request("GET", "/api/bootstrap", headers={"Host": "selahplan.vercel.app"})
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                boot = json.loads(res.read().decode())
+                self.assertEqual(boot["sync_mode"], "poll")
+                self.assertEqual(boot["storage"], "sqlite")
+
+                conn.request("GET", "/", headers={"Host": "selahplan.vercel.app"})
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertIn(b"SelahPlan", res.read())
+
+                body = json.dumps({"name": "클라우드"}).encode()
+                conn.request("POST", "/api/members", body=body, headers={
+                    "Host": "selahplan.vercel.app",
+                    "Origin": "https://selahplan.vercel.app",
+                    "Content-Type": "application/json",
+                })
+                res = conn.getresponse()
+                self.assertEqual(res.status, 201)
+                res.read()
+
+                conn.request("POST", "/api/members", body=body, headers={
+                    "Host": "selahplan.vercel.app",
+                    "Origin": "https://evil.example",
+                    "Content-Type": "application/json",
+                })
+                res = conn.getresponse()
+                self.assertEqual(res.status, 403)
+                res.read()
 
 
 if __name__ == "__main__":

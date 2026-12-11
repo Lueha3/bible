@@ -22,7 +22,22 @@ python3 server.py
 
 예시 일정을 포함해 처음부터 다시 시작하려면 서버를 끄고 `data/selahplan.db*` 파일을 지우세요.
 
-## 공개 링크로 24시간 배포하기 (Render 원클릭)
+## 공개 링크로 24시간 배포하기 (Vercel + Neon Postgres 추천)
+
+무료로 24시간 무절전·영구 저장되는 팀 공유 링크(`https://<프로젝트명>.vercel.app`)를 만들 수 있습니다.
+
+1. **Neon 프로젝트 준비**
+   - [Neon 콘솔](https://console.neon.tech)에서 프로젝트를 만들고 **Connection string**(`postgresql://...`)을 복사합니다. *(또는 Vercel 대시보드 Storage 탭에서 Neon을 1클릭 연동하면 환경변수가 자동 등록됩니다.)*
+2. **Vercel 프로젝트 연결**
+   - [Vercel 대시보드](https://vercel.com/new) → **Import Git Repository** → `Lueha3/bible` 선택
+   - **Environment Variables**에 아래 하나를 추가합니다:
+     - `DATABASE_URL` = 복사한 Neon `postgresql://...` 주소 *(Vercel Marketplace로 Neon을 붙이면 자동 입력됨)*
+   - **Deploy** 클릭 (약 1분 완료)
+3. **연결 확인**
+   - 배포된 주소 뒤 `/healthz`를 열었을 때 `{"ok": true, "storage": "postgres"}`가 보이면 Neon DB 영구 저장 연동 완료입니다.
+   - 첫 접속 시 스키마와 예시 일정이 Neon에 자동 생성되며, Vercel 환경에서는 5초 자동 동기화로 팀원 화면이 함께 갱신됩니다.
+
+### Render 원클릭 배포 (대안)
 
 팀원 누구나 인터넷 주소(`https://selahplan.onrender.com` 형태)로 접속하고 실시간 동기화·브라우저 OS 알림까지 쓰려면 Render에 바로 배포할 수 있습니다.
 
