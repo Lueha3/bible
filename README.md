@@ -22,6 +22,21 @@ python3 server.py
 
 예시 일정을 포함해 처음부터 다시 시작하려면 서버를 끄고 `data/selahplan.db*` 파일을 지우세요.
 
+## 공개 링크로 24시간 배포하기 (Render 원클릭)
+
+팀원 누구나 인터넷 주소(`https://selahplan.onrender.com` 형태)로 접속하고 실시간 동기화·브라우저 OS 알림까지 쓰려면 Render에 바로 배포할 수 있습니다.
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Lueha3/bible)
+
+1. 위 버튼(또는 <https://render.com/deploy?repo=https://github.com/Lueha3/bible>)을 눌러 GitHub 계정으로 로그인합니다.
+2. `render.yaml` 설정이 자동으로 불러와집니다. **Apply / Create Blueprint**를 누르면 약 1분 뒤 HTTPS 공개 링크가 생성됩니다.
+3. Railway·Fly.io·Koyeb 등 다른 클라우드에서도 루트의 `Dockerfile`로 바로 배포할 수 있습니다.
+
+> **참고 (데이터 영속성)**
+> - **Render 무료 플랜(Free)**은 15분간 접속이 없으면 절전 모드에 들어가 첫 접속에 20~30초 걸릴 수 있고, 서버 재시작/재배포 시 로컬 SQLite 파일이 초기화됩니다.
+> - 팀 일정을 재배포 후에도 영구 보존하려면 Render에서 **Persistent Disk**를 `/var/data`에 마운트하고 환경변수 `SELAHPLAN_DB_PATH=/var/data/selahplan.db`를 설정하세요. (Railway·Fly.io 볼륨 마운트도 동일)
+> - 로그인·비밀번호 없이 링크로 바로 편집할 수 있도록 설정되어 있으므로, 링크는 팀원에게만 공유하는 것을 권장합니다.
+
 ## 팀과 함께 쓰기 (같은 네트워크)
 
 ```bash

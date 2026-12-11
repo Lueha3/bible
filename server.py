@@ -4,7 +4,9 @@ import json
 import os
 import queue
 import re
+import signal
 import sys
+import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -238,7 +240,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             url = urlsplit(self.path)
             raw = self._read_body()
-            if url.path == "/api/events" and self.command == "GET":
+            if url.path == "/healthz" and self.command in ("GET", "HEAD"):
+                self._send_json(200, {"ok": True})
+            elif url.path == "/api/events" and self.command == "GET":
                 self._serve_events()
             elif url.path == "/api" or url.path.startswith("/api/"):
                 self._serve_api(url, raw)
@@ -363,7 +367,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    host = os.environ.get("HOST") or "127.0.0.1"
+    default_host = "0.0.0.0" if any(
+        os.environ.get(k) for k in ("RENDER", "RAILWAY_ENVIRONMENT", "FLY_APP_NAME", "KOYEB_APP_NAME")
+    ) else "127.0.0.1"
+    host = os.environ.get("HOST") or default_host
     port = int(os.environ.get("PORT") or 8787)
     db = Database()
     try:
@@ -371,6 +378,9 @@ def main():
     except OSError as error:
         sys.exit("서버를 시작하지 못했습니다 (%s:%d): %s\n다른 포트로 실행하려면: PORT=8788 python3 server.py"
                  % (host, port, error))
+    def _handle_sigterm(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     shown = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
     print("SelahPlan 실행 중 → http://%s:%d" % (shown, server.server_port), flush=True)
     if host == "0.0.0.0":

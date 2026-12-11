@@ -295,6 +295,10 @@ class HttpTest(ServerCase):
         json.loads((ROOT / "static" / "manifest.json").read_text(encoding="utf-8"))
         status, body, _ = self.raw("HEAD", "/")
         self.assertEqual((status, body), (200, b""))
+        status, body, _ = self.raw("GET", "/healthz")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body.decode("utf-8")), {"ok": True})
+        self.assertEqual(self.raw("HEAD", "/healthz")[0], 200)
 
     def test_path_traversal_is_blocked(self):
         for path in ("/../server.py", "/%2e%2e/server.py", "/..%2fserver.py", "/%2e%2e%2fdata%2fproverbs_31.json",
