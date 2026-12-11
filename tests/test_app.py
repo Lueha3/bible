@@ -1,0 +1,446 @@
+"""SelahPlan 통합 테스트: python3 -m unittest discover -s tests -v"""
+import http.client
+import json
+import os
+import plistlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+os.environ["SELAHPLAN_QUIET"] = "1"
+os.environ.pop("SELAHPLAN_NOW", None)
+
+import server  # noqa: E402
+from app import proverbs  # noqa: E402
+from app.db import CATEGORIES, Database  # noqa: E402
+from app.sse import Broker  # noqa: E402
+
+
+def kst(text):
+    return datetime.fromisoformat(text).replace(tzinfo=proverbs.KST)
+
+
+def settings(**changes):
+    return {**proverbs.DEFAULT_SETTINGS, **changes}
+
+
+class ProverbsTest(unittest.TestCase):
+    def today(self, day, **changes):
+        return proverbs.today_payload(settings(**changes), date.fromisoformat(day), kst(day + "T12:00"))
+
+    def test_upcoming_previews_day_one(self):
+        for day, left in (("2026-12-11", 2), ("2026-12-12", 1)):
+            payload = self.today(day)
+            self.assertEqual((payload["status"], payload["days_until_start"], payload["day_number"]),
+                             ("upcoming", left, 1))
+        self.assertEqual(self.today("2026-12-11")["message"], "D-2 · 12월 13일(일) 07:00 잠언 1장 시작 예정")
+
+    def test_every_day_maps_to_its_chapter(self):
+        for n in range(31):
+            payload = self.today((date(2026, 12, 13) + timedelta(days=n)).isoformat())
+            self.assertEqual(payload["status"], "active")
+            self.assertEqual(payload["reading"]["chapter"], n + 1)
+        self.assertEqual(payload["date"], "2027-01-12")
+        self.assertEqual(payload["reading"]["reference"], "잠언 31:25-26")
+        self.assertEqual(payload["end_date"], "2027-01-12")
+
+    def test_loop_and_completed(self):
+        looped = self.today("2027-01-13")
+        self.assertEqual((looped["status"], looped["day_number"], looped["cycle"]), ("active", 1, 2))
+        self.assertEqual(looped["cycle_start_date"], "2027-01-13")
+        done = self.today("2027-01-13", auto_loop=False)
+        self.assertEqual((done["status"], done["day_number"]), ("completed", 31))
+        self.assertIsNone(done["next_alarm_in_seconds"])
+
+    def test_next_alarm(self):
+        def left(now, **changes):
+            return proverbs.today_payload(settings(**changes), now=kst(now))["next_alarm_in_seconds"]
+        self.assertEqual(left("2026-12-13T06:59:30"), 30)
+        self.assertEqual(left("2026-12-13T07:00:00"), 86400)
+        self.assertEqual(left("2026-12-11T07:00:00"), 2 * 86400)  # 시작 전에는 시작일 07:00까지
+        self.assertEqual(left("2026-12-13T07:00:00", alarm_time="07:10"), 600)
+        self.assertIsNone(left("2026-12-13T06:00:00", alarm_enabled=False))
+        self.assertEqual(left("2027-01-12T06:59:00", auto_loop=False), 60)
+        self.assertIsNone(left("2027-01-12T07:00:00", auto_loop=False))
+
+    def test_calendar(self):
+        calendar = proverbs.calendar_payload(settings(), today=date(2026, 12, 14))
+        self.assertEqual(len(calendar["days"]), 31)
+        self.assertEqual([d["state"] for d in calendar["days"][:3]], ["past", "today", "upcoming"])
+        self.assertEqual((calendar["days"][0]["weekday"], calendar["end_date"]), ("일", "2027-01-12"))
+        second = proverbs.calendar_payload(settings(), today=date(2027, 1, 20))
+        self.assertEqual((second["cycle"], second["start_date"]), (2, "2027-01-13"))
+
+    def test_kst_is_utc_plus_nine(self):
+        self.assertEqual(proverbs.now_kst().utcoffset(), timedelta(hours=9))
+
+
+class ServerCase(unittest.TestCase):
+    NOW = "2026-12-13T07:05:00"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.set_now(self.NOW)
+        self.db_path = Path(self.tmp.name) / "test.db"
+        self.db = Database(self.db_path)
+        self.server = server.SelahPlanServer(("127.0.0.1", 0), self.db, heartbeat=0.2)
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+
+        def stop():
+            self.server.shutdown()
+            self.server.server_close()
+            thread.join()
+        self.addCleanup(stop)
+
+    def set_now(self, text):
+        patcher = mock.patch.object(proverbs, "now_kst", lambda: kst(text))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def raw(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            conn.request(method, path, body, headers or {})
+            response = conn.getresponse()
+            return response.status, response.read(), response.headers
+        finally:
+            conn.close()
+
+    def api(self, method, path, body=None, expect=200):
+        data = None if body is None else json.dumps(body).encode()
+        status, raw, _ = self.raw(method, path, data, {"Content-Type": "application/json"})
+        self.assertEqual(status, expect, raw.decode())
+        return json.loads(raw)
+
+    def new_item(self, **changes):
+        body = {"title": "새 일정", "category": "dev", "due_date": "2026-12-20", **changes}
+        return self.api("POST", "/api/items", body, 201)["item"]
+
+
+class ItemApiTest(ServerCase):
+    def test_bootstrap_and_seed(self):
+        data = self.api("GET", "/api/bootstrap")
+        self.assertEqual([m["name"] for m in data["members"]], ["리더", "기획", "개발", "디자인"])
+        self.assertEqual({i["category"] for i in data["items"]}, set(CATEGORIES))
+        self.assertTrue(all("2026-12-11" <= i["due_date"] <= "2026-12-18" for i in data["items"]))
+        cutoffs = {i["due_date"] for i in data["items"] if i["category"] == "cutoff" and i["status"] != "done"}
+        self.assertLessEqual({"2026-12-12", "2026-12-13", "2026-12-14"}, cutoffs)  # 12-11 기준 D-1~D-3
+        self.assertEqual(data["devotional"]["day_number"], 1)
+        self.assertEqual(len(data["calendar"]["days"]), 31)
+
+    def test_crud_persists(self):
+        for category in CATEGORIES:
+            item = self.new_item(category=category, title="생성 " + category)
+            self.assertEqual((item["status"], item["due_time"], item["project"]), ("todo", "18:00", "공통"))
+            updated = self.api("PATCH", "/api/items/%d" % item["id"], {
+                "status": "done", "assignee_id": 2, "checklist": [{"text": "확인", "done": True}]})["item"]
+            self.assertEqual((updated["status"], updated["assignee_name"]), ("done", "기획"))
+            # 새 연결(재시작)에서도 남아 있고 시드가 다시 들어가지 않는다.
+            again = Database(self.db_path).get_item(item["id"])
+            self.assertEqual(again["checklist"], [{"text": "확인", "done": True}])
+            self.api("DELETE", "/api/items/%d" % item["id"])
+            self.api("GET", "/api/items/%d" % item["id"], expect=404)
+        self.assertEqual(len(self.api("GET", "/api/items")["items"]), 13)
+
+    def test_filters(self):
+        def titles(query):
+            return [i["title"] for i in self.api("GET", "/api/items?" + query)["items"]]
+        self.new_item(title="100% 완성", project="특수", assignee_id=3)
+        self.assertEqual(titles("q=100%25"), ["100% 완성"])
+        self.assertEqual(titles("q=%25%25"), [])
+        self.assertEqual(titles("project=%ED%8A%B9%EC%88%98&category=dev&assignee_id=3&status=todo"), ["100% 완성"])
+        self.assertEqual(titles("category=upload&project=%ED%8A%B9%EC%88%98"), [])
+        self.api("GET", "/api/items?category=nope", expect=400)
+
+    def test_validation(self):
+        good = {"title": "일정", "category": "dev", "due_date": "2026-12-20"}
+        for bad in ({"title": "  "}, {"title": 3}, {"title": "가" * 101}, {"category": "x"}, {"category": []},
+                    {"due_date": "2026-02-30"}, {"due_date": "20261220"}, {"due_time": "25:00"},
+                    {"assignee_id": 999}, {"assignee_id": "1"}, {"assignee_id": True}, {"alarm_at": "내일"},
+                    {"checklist": ["x"]}, {"status": "nope"}, {"title": "\ud800"}):
+            with self.subTest(bad=repr(bad)):
+                self.assertIn("error", self.api("POST", "/api/items", {**good, **bad}, 400))
+        self.api("PATCH", "/api/items/1", {}, 400)
+        self.api("PATCH", "/api/items/9999", {"title": "없음"}, 404)
+        self.api("DELETE", "/api/items/9999", expect=404)
+        self.assertEqual(self.raw("POST", "/api/items", b"{oops")[0], 400)
+        self.assertEqual(self.raw("POST", "/api/items", b"[]")[0], 400)
+        self.assertEqual(self.raw("POST", "/api/items", b" " * (300 * 1024))[0], 413)
+
+    def test_sql_text_is_stored_verbatim(self):
+        text = "'); DROP TABLE members;-- <script>alert(1)</script>"
+        self.assertEqual(self.new_item(title=text)["title"], text)
+        self.assertEqual(len(self.api("GET", "/api/members")["members"]), 4)
+
+    def test_comments(self):
+        item = self.new_item()
+        path = "/api/items/%d/comments" % item["id"]
+        comment = self.api("POST", path, {"member_id": 2, "body": "좋아요"}, 201)["comment"]
+        self.assertEqual((comment["member_name"], comment["body"]), ("기획", "좋아요"))
+        self.assertEqual(len(self.api("GET", path)["comments"]), 1)
+        self.api("POST", path, {"member_id": 2, "body": " "}, 400)
+        self.api("POST", path, {"body": "누구"}, 400)
+        self.api("POST", "/api/items/9999/comments", {"member_id": 1, "body": "x"}, 404)
+        self.api("DELETE", "/api/items/%d" % item["id"])
+        with sqlite3.connect(str(self.db_path)) as conn:
+            left = conn.execute("SELECT COUNT(*) FROM item_comments WHERE item_id = ?", (item["id"],)).fetchone()[0]
+        conn.close()
+        self.assertEqual(left, 0)
+
+    def test_members(self):
+        member = self.api("POST", "/api/members", {"name": " 새벽 ", "avatar_color": "#2F6260"}, 201)["member"]
+        self.assertEqual((member["name"], member["role"]), ("새벽", "팀원"))
+        self.api("POST", "/api/members", {"name": "새벽"}, 409)
+        self.api("POST", "/api/members", {"name": ""}, 400)
+        self.api("POST", "/api/members", {"name": "x", "avatar_color": "red;}"}, 400)
+
+    def test_concurrent_writes(self):
+        errors = []
+
+        def work(n):
+            try:
+                self.new_item(title="동시 %d" % n)
+            except BaseException as error:  # 스레드 안의 실패를 본 테스트로 전달
+                errors.append(error)
+        threads = [threading.Thread(target=work, args=(n,)) for n in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(self.api("GET", "/api/items")["items"]), 25)
+
+
+class AlarmApiTest(ServerCase):
+    def due(self):
+        return [i["id"] for i in self.api("GET", "/api/alarms/due")["alarms"]]
+
+    def test_due_and_ack(self):
+        self.assertEqual(self.due(), [])  # 시드의 지난 알람은 울리지 않는다.
+        item = self.new_item(due_date="2026-12-13", due_time="07:35")  # 기본: 30분 전 = 07:05
+        later = self.new_item(due_date="2026-12-13", due_time="07:36")
+        self.assertEqual(self.due(), [item["id"]])
+        self.assertTrue(self.api("POST", "/api/alarms/%d/ack" % item["id"])["item"]["alarm_fired"])
+        self.assertEqual(self.due(), [])
+        self.set_now("2026-12-13T07:06:00")
+        self.assertEqual(self.due(), [later["id"]])
+        self.api("PATCH", "/api/items/%d" % later["id"], {"status": "done"})
+        self.assertEqual(self.due(), [])
+        self.api("POST", "/api/alarms/9999/ack", expect=404)
+
+    def test_rescheduling_rearms(self):
+        item = self.new_item(due_date="2026-12-13", due_time="08:00", alarm_at="2026-12-13T07:00")
+        url = "/api/items/%d" % item["id"]
+        self.api("POST", "/api/alarms/%d/ack" % item["id"])
+        self.assertTrue(self.api("PATCH", url, {"title": "이름만 변경"})["item"]["alarm_fired"])
+        moved = self.api("PATCH", url, {"due_date": "2026-12-14"})["item"]
+        self.assertEqual((moved["alarm_at"], moved["alarm_fired"]), ("2026-12-14T07:00", False))
+        self.assertFalse(self.api("PATCH", url, {"alarm_enabled": False})["item"]["alarm_enabled"])
+        self.set_now("2026-12-14T09:00:00")
+        self.assertNotIn(item["id"], self.due())
+        self.api("PATCH", url, {"alarm_enabled": True})
+        self.assertIn(item["id"], self.due())
+
+
+class DevotionalApiTest(ServerCase):
+    def test_today_and_calendar(self):
+        today = self.api("GET", "/api/devotional/today")
+        self.assertEqual((today["date"], today["reading"]["reference"]), ("2026-12-13", "잠언 1:7"))
+        self.assertEqual(today["next_alarm_in_seconds"], 86400 - 300)
+        self.assertEqual(self.api("GET", "/api/devotional/today?date=2027-01-12")["day_number"], 31)
+        self.api("GET", "/api/devotional/today?date=bad", expect=400)
+        self.assertEqual(len(self.api("GET", "/api/devotional/calendar")["days"]), 31)
+
+    def test_checkin(self):
+        url = "/api/devotional/checkin"
+        self.api("POST", url, {"member_id": 2, "note": "감사"}, 201)
+        again = self.api("POST", url, {"member_id": 2}, 201)["checkin"]
+        self.assertEqual((again["note"], again["target_date"], again["day_number"]), ("감사", "2026-12-13", 1))
+        self.api("POST", url, {"member_id": 3}, 201)
+        self.assertEqual(len(self.api("GET", "/api/devotional/today")["checkins"]), 2)
+        self.assertEqual(self.api("GET", "/api/devotional/calendar")["days"][0]["checkin_count"], 2)
+        self.api("POST", url, {"member_id": 2, "target_date": "2026-12-14"}, 400)
+        self.api("POST", url, {"member_id": 99}, 400)
+
+    def test_settings(self):
+        url = "/api/devotional/settings"
+        saved = self.api("PATCH", url, {"alarm_time": "06:30", "start_date": "2026-12-12",
+                                        "sound_enabled": False, "auto_loop": False})["settings"]
+        self.assertEqual((saved["alarm_time"], saved["sound_enabled"], saved["alarm_enabled"]), ("06:30", False, True))
+        self.assertEqual(self.api("GET", "/api/devotional/today")["day_number"], 2)
+        self.assertEqual(Database(self.db_path).get_settings()["alarm_time"], "06:30")
+        for bad in ({"alarm_time": "7:00"}, {"start_date": "x"}, {"auto_loop": "yes"}, {}):
+            self.api("PATCH", url, bad, 400)
+
+
+class HttpTest(ServerCase):
+    def test_static_files(self):
+        for path, kind in (("/", "text/html"), ("/styles.css", "text/css"), ("/app.js", "text/javascript"),
+                           ("/alarm.js", "text/javascript"), ("/sw.js", "text/javascript"),
+                           ("/manifest.json", "application/manifest+json"), ("/icon.svg", "image/svg+xml")):
+            status, body, headers = self.raw("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertTrue(headers["Content-Type"].startswith(kind) and body)
+        json.loads((ROOT / "static" / "manifest.json").read_text(encoding="utf-8"))
+        status, body, _ = self.raw("HEAD", "/")
+        self.assertEqual((status, body), (200, b""))
+
+    def test_path_traversal_is_blocked(self):
+        for path in ("/../server.py", "/%2e%2e/server.py", "/..%2fserver.py", "/%2e%2e%2fdata%2fproverbs_31.json",
+                     "/static/../../server.py", "//etc/passwd", "/%2Fetc%2Fpasswd", "/..%5cserver.py",
+                     "/app.js%00.css", "/../static_evil/x.js"):
+            with self.subTest(path=path):
+                status, body, _ = self.raw("GET", path)
+                self.assertEqual(status, 404)
+                self.assertNotIn(b"SelahPlanServer", body)
+
+    def test_symlink_outside_static_is_blocked(self):
+        root = Path(self.tmp.name).resolve() / "static"
+        root.mkdir()
+        (root / "ok.js").write_text("ok")
+        (root / "leak.json").symlink_to(ROOT / "data" / "proverbs_31.json")
+        with mock.patch.object(server, "STATIC_ROOT", root):
+            self.assertEqual(self.raw("GET", "/ok.js")[0], 200)
+            self.assertEqual(self.raw("GET", "/leak.json")[0], 404)
+
+    def test_unknown_routes_and_origin(self):
+        self.assertEqual(self.raw("GET", "/api/nope")[0], 404)
+        self.assertEqual(self.raw("DELETE", "/api/members")[0], 405)
+        self.assertEqual(self.raw("POST", "/")[0], 405)
+        body = json.dumps({"name": "침입"}).encode()
+        self.assertEqual(self.raw("POST", "/api/members", body, {"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(
+            self.raw("POST", "/api/members", body, {"Host": "evil.example", "Origin": "http://evil.example"})[0],
+            403,
+        )
+        own = "http://127.0.0.1:%d" % self.server.server_port
+        self.assertEqual(self.raw("POST", "/api/members", body, {"Origin": own})[0], 201)
+
+
+class SseTest(ServerCase):
+    def setUp(self):
+        super().setUp()
+        self.conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.addCleanup(self.conn.close)
+        self.conn.request("GET", "/api/events")
+        self.stream = self.conn.getresponse()
+        self.assertTrue(self.stream.headers["Content-Type"].startswith("text/event-stream"))
+        self.assertEqual(self.next_event()[0], "connected")
+
+    def next_event(self):
+        name = None
+        while True:
+            line = self.stream.readline().decode().rstrip("\n")
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: "):
+                return name, json.loads(line[6:])
+
+    def expect(self, name):
+        while True:
+            event, data = self.next_event()
+            if event != "heartbeat":
+                self.assertEqual(event, name)
+                return data
+
+    def test_changes_are_broadcast(self):
+        item = self.new_item(title="실시간")
+        self.assertEqual(self.expect("item_created")["item"]["title"], "실시간")
+        url = "/api/items/%d" % item["id"]
+        self.api("PATCH", url, {"status": "review"})
+        self.assertEqual(self.expect("item_updated")["item"]["status"], "review")
+        self.api("POST", url + "/comments", {"member_id": 1, "body": "댓글"}, 201)
+        self.assertEqual(self.expect("comment_created")["comment"]["body"], "댓글")
+        self.api("POST", "/api/alarms/%d/ack" % item["id"])
+        self.assertTrue(self.expect("item_updated")["item"]["alarm_fired"])
+        self.api("DELETE", url)
+        self.assertEqual(self.expect("item_deleted")["id"], item["id"])
+        self.api("PATCH", "/api/devotional/settings", {"alarm_time": "06:50"})
+        self.assertEqual(self.expect("settings_updated")["settings"]["alarm_time"], "06:50")
+        self.api("POST", "/api/devotional/checkin", {"member_id": 1}, 201)
+        self.assertEqual(self.expect("devotional_checked_in")["checkin"]["member_name"], "리더")
+        self.api("POST", "/api/members", {"name": "새벽"}, 201)
+        self.assertEqual(self.expect("member_created")["member"]["name"], "새벽")
+
+    def test_heartbeat(self):
+        self.assertEqual(self.next_event()[0], "heartbeat")
+
+
+class BrokerTest(unittest.TestCase):
+    def test_slow_subscriber_is_dropped(self):
+        broker = Broker(max_pending=2)
+        slow = broker.subscribe()
+        for n in range(4):
+            broker.publish("x", {"n": n})
+        self.assertEqual(broker.subscriber_count, 0)
+        self.assertIsNotNone(slow.get_nowait())
+        self.assertIsNotNone(slow.get_nowait())
+        self.assertIsNone(slow.get_nowait())
+
+
+class AlarmScriptTest(unittest.TestCase):
+    def run_script(self, *args, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            full = {**os.environ, "SELAHPLAN_DB_PATH": str(Path(tmp) / "none.db"), "PYTHONIOENCODING": "utf-8", **env}
+            full.pop("SELAHPLAN_WEBHOOK_URL", None)
+            return subprocess.run([sys.executable, str(ROOT / "scripts" / "proverbs_alarm.py"), *args],
+                                  env=full, capture_output=True, encoding="utf-8", timeout=30)
+
+    def test_dry_run(self):
+        for day, reference in (("2026-12-13", "잠언 1:7"), ("2027-01-12", "잠언 31:25-26"), ("2027-01-13", "잠언 1:7")):
+            result = self.run_script("--dry-run", "--date", day)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("[dry-run] " + day, result.stdout)
+            self.assertIn(reference, result.stdout)
+
+    def test_does_not_send_before_start(self):
+        result = self.run_script(SELAHPLAN_NOW="2026-12-11T07:00:00")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("보내지 않습니다", result.stdout)
+
+    def test_uses_saved_settings_and_prints_plist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "s.db")
+            Database(path).update_settings({"start_date": "2026-12-12", "alarm_time": "06:40"})
+            result = self.run_script("--dry-run", "--date", "2026-12-13", SELAHPLAN_DB_PATH=path)
+            self.assertIn("06:40 오늘의 잠언 · 잠언 2:6", result.stdout)
+            plist = plistlib.loads(self.run_script("--print-launchd", SELAHPLAN_DB_PATH=path, TZ="Asia/Seoul").stdout.encode())
+            self.assertEqual(plist["StartCalendarInterval"], {"Hour": 6, "Minute": 40})
+            utc = plistlib.loads(self.run_script("--print-launchd", SELAHPLAN_DB_PATH=path, TZ="UTC").stdout.encode())
+            self.assertEqual(utc["StartCalendarInterval"], {"Hour": 21, "Minute": 40})
+            self.assertTrue(Path(plist["ProgramArguments"][1]).is_file())
+
+    def test_webhook(self):
+        from scripts import proverbs_alarm
+        received = []
+
+        class Hook(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        hook = HTTPServer(("127.0.0.1", 0), Hook)
+        self.addCleanup(hook.server_close)
+        threading.Thread(target=hook.handle_request, daemon=True).start()
+        proverbs_alarm.send_webhook("http://127.0.0.1:%d/" % hook.server_port, "잠언 1:7")
+        self.assertEqual(received, [{"text": "잠언 1:7"}])
+        with self.assertRaises(ValueError):
+            proverbs_alarm.send_webhook("file:///etc/passwd", "x")
+
+
+if __name__ == "__main__":
+    unittest.main()

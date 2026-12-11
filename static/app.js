@@ -1,0 +1,973 @@
+import {
+  AlarmEngine, chime, formatLeft, getVolume, kst, nextAlarm, notificationState,
+  requestNotifications, setVolume, stopFlash, store, syncClock, unlockAudio,
+} from './alarm.js';
+
+// ---------- 도우미 ----------
+
+const $ = id => document.getElementById(id);
+// 모든 동적 문자열은 이 함수를 거쳐서만 HTML에 들어간다.
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+const dots = date => date.replaceAll('-', '.');
+const shortDate = date => date.slice(5).replace('-', '.');
+const WEEKDAYS = '일월화수목금토';
+const utc = date => new Date(`${date}T00:00:00Z`);
+const dayDiff = (a, b) => Math.round((utc(a) - utc(b)) / 86400000);
+const today = () => kst().date;
+
+const iconPaths = {
+  board: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m6-16v16"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/>',
+  flag: '<path d="M5 21V4c4-4 9 4 14 0v10c-5 4-10-4-14 0"/>',
+  book: '<path d="M3 5c3-1 6 0 9 2 3-2 6-3 9-2v13c-3-1-6 0-9 2-3-2-6-3-9-2zM12 7v13"/>',
+  search: '<circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/>',
+  chevrons: '<path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/>',
+  sunrise: '<path d="M2 17h20M5 21h14M7 17a5 5 0 0 1 10 0M12 3v4M3 9l3 2m15-2-3 2"/>',
+  bell: '<path d="M6 10a6 6 0 0 1 12 0c0 5 2 6 2 7H4c0-1 2-2 2-7M10 20h4"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>', arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
+  check: '<path d="m4 12 5 5L20 6"/>', x: '<path d="m6 6 12 12M18 6 6 18"/>',
+  menu: '<path d="M3 5h18M3 12h18M3 19h18"/>', layout: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
+  upload: '<path d="M12 15V3m-5 5 5-5 5 5M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/>',
+  dev: '<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>', assignment: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="m8 12 3 3 5-6"/>',
+  proposal: '<path d="M5 3h9l5 5v13H5zM14 3v5h5M8 12h8m-8 4h6"/>',
+  left: '<path d="m15 5-7 7 7 7"/>', right: '<path d="m9 5 7 7-7 7"/>',
+};
+const icon = name => `<svg class="ico" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+
+const categories = { upload: '업로드 일정', dev: '개발할 프로그램', assignment: '과제', proposal: '기획안 일정', cutoff: '프로젝트 커트라인' };
+const statuses = { todo: '예정', in_progress: '진행 중', review: '검수', done: '완료' };
+const priorities = { urgent: '긴급', high: '높음', normal: '보통', low: '낮음' };
+const views = {
+  board: ['대시보드 · 보드', '보드', 'board'], calendar: ['월간 캘린더', '월간 캘린더', 'calendar'],
+  cutoffs: ['프로젝트 커트라인', '커트라인', 'flag'], readings: ['잠언 31일', '잠언 31일', 'book'],
+};
+const alarmChoices = { off: '사용 안 함', 10: '마감 10분 전', 30: '마감 30분 전', 60: '마감 1시간 전', custom: '직접 지정' };
+// 아바타 글자색(DB 값) → 바탕색
+const palette = {
+  '#395835': '#DFE9D7', '#655177': '#E9E2F1', '#436172': '#DEE8ED', '#805134': '#F3DECF',
+  '#8A3F55': '#F5DFE5', '#6B5A1E': '#F0E9CC', '#2F6260': '#D8EBE8', '#4F5568': '#E4E6EC',
+};
+
+const state = {
+  ready: false, view: 'board', layout: store.get('selahplan_layout') === 'list' ? 'list' : 'board',
+  category: '', query: '', project: '', assignee: '',
+  members: [], items: [], devotional: null, calendar: null, settings: null,
+  memberId: Number(store.get('selahplan_member_id')) || null,
+  year: 0, month: 0, itemId: null, comments: [],
+  customAlarm: false, // 드로어에서 '직접 지정'을 골라 입력 칸을 연 상태
+  reading: null, // 열려 있는 잠언 모달
+};
+const deletedIds = new Set();
+
+// ---------- API ----------
+
+async function api(path, method = 'GET', body) {
+  let response;
+  try {
+    response = await fetch(path, {
+      method, cache: 'no-store',
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error('서버에 연결할 수 없습니다. 잠시 뒤 다시 시도해 주세요.');
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || '요청을 처리하지 못했습니다.');
+  return data;
+}
+
+/** 실패하면 안내를 띄우고 undefined를 돌려준다. */
+async function attempt(task) {
+  try { return await task(); } catch (error) { notify(error.message, 5000); return undefined; }
+}
+
+// ---------- 데이터 ----------
+
+const member = id => state.members.find(m => m.id === id);
+const me = () => member(state.memberId);
+const findItem = id => state.items.find(i => i.id === id);
+const isOpen = item => item.status !== 'done';
+const dueOrder = (a, b) => `${a.due_date}${a.due_time}`.localeCompare(`${b.due_date}${b.due_time}`) || a.id - b.id;
+
+function upsertItem(item) {
+  if (deletedIds.has(item.id)) return;
+  const index = state.items.findIndex(i => i.id === item.id);
+  if (index < 0) state.items.push(item);
+  // 늦게 도착한 응답이 최신 변경을 덮지 않게 한다.
+  else if (item.updated_at >= state.items[index].updated_at) state.items[index] = item;
+  state.items.sort(dueOrder);
+}
+
+function removeItem(id) {
+  deletedIds.add(id);
+  state.items = state.items.filter(i => i.id !== id);
+  if (state.itemId === id && $('drawer').open) {
+    state.itemId = null;
+    $('drawer').close();
+    notify('이 일정은 삭제됐어요.');
+  }
+}
+
+async function refresh() {
+  const data = await api('/api/bootstrap');
+  syncClock(data.server_time);
+  const known = new Map(state.items.map(i => [i.id, i]));
+  state.items = data.items.filter(i => !deletedIds.has(i.id)).map(i => {
+    const local = known.get(i.id);
+    return local && local.updated_at > i.updated_at ? local : i;
+  });
+  Object.assign(state, {
+    members: data.members, devotional: data.devotional, calendar: data.calendar, settings: data.settings,
+  });
+  if (!me()) state.memberId = data.members[0]?.id ?? null;
+  if (!state.year) goToday();
+  if (state.itemId && !findItem(state.itemId)) removeItem(state.itemId);
+  state.ready = true;
+  render();
+  syncDrawer();
+  if (state.itemId) loadComments(state.itemId);
+}
+
+async function refreshDevotional() {
+  const [devotional, calendar] = await Promise.all([api('/api/devotional/today'), api('/api/devotional/calendar')]);
+  Object.assign(state, { devotional, calendar, settings: devotional.settings });
+  render();
+}
+
+function goToday() {
+  const [year, month] = today().split('-').map(Number);
+  state.year = year;
+  state.month = month - 1;
+}
+
+// ---------- 조각 ----------
+
+function countdown(date) {
+  const n = dayDiff(date, today());
+  return n === 0 ? 'D-Day' : n > 0 ? `D-${n}` : `D+${-n} 지연`;
+}
+
+function avatar(person) {
+  const name = person?.name ?? person?.member_name ?? '미지정';
+  const ink = /^#[0-9a-f]{6}$/i.test(person?.avatar_color) ? person.avatar_color.toUpperCase() : '#59665D';
+  const mix = i => Math.round(255 - (255 - parseInt(ink.slice(i, i + 2), 16)) * 0.16).toString(16).padStart(2, '0');
+  const background = palette[ink] || `#${mix(1)}${mix(3)}${mix(5)}`;
+  const initial = person ? [...name][0] : '–';
+  return `<span class="avatar" style="--av-ink:${ink};--av-bg:${background}" title="${esc(name)}" role="img" aria-label="${esc(name)}">${esc(initial)}</span>`;
+}
+
+const tag = category => `<span class="tag ${category}">${icon(category === 'cutoff' ? 'flag' : category)}${categories[category]}</span>`;
+const closeButton = () => `<button class="iconbtn close" type="button" data-close aria-label="닫기">${icon('x')}</button>`;
+const options = (entries, chosen) => entries.map(([value, label]) => `<option value="${esc(value)}" ${String(chosen) === String(value) ? 'selected' : ''}>${esc(label)}</option>`).join('');
+const objectOptions = (object, chosen) => options(Object.entries(object), chosen);
+const memberOptions = chosen => options([['', '미지정'], ...state.members.map(m => [m.id, m.name])], chosen ?? '');
+const projects = () => [...new Set(state.items.map(i => i.project))].sort((a, b) => a.localeCompare(b, 'ko'));
+const projectList = id => `<datalist id="${id}">${projects().map(p => `<option value="${esc(p)}"></option>`).join('')}</datalist>`;
+const checkedBy = (checkins, id) => checkins.some(c => c.member_id === id);
+const checkedToday = () => checkedBy(state.devotional.checkins, state.memberId);
+
+function landscape() {
+  const rays = Array.from({ length: 31 }, (_, n) => `<path d="M185 42v-${n % 3 === 0 ? 12 : 7}" transform="rotate(${n * 360 / 31} 185 78)"/>`).join('');
+  const ridge = 'M-10 171 Q28 146 65 153 Q107 161 138 138 Q183 103 203 111 Q237 122 284 92 Q316 70 337 82 L337 230 L-10 230Z';
+  const hill = 'M-10 199 Q64 193 105 163 Q150 134 193 151 Q235 170 280 144 Q313 125 337 132 L337 231 L-10 231Z';
+  const front = 'M-10 216 Q55 175 119 184 Q172 200 216 178 Q248 162 278 181 Q304 191 338 177 L338 232 L-10 232Z';
+  const contours = (count, step, curve) => Array.from({ length: count }, (_, n) => `<path d="${curve}" transform="translate(0 ${n * step})"/>`).join('');
+  const pine = ([x, y, s]) => `<use href="#pine" transform="translate(${x} ${y}) scale(${s})"/>`;
+  $('landscape').innerHTML = `<svg viewBox="0 0 330 225" preserveAspectRatio="xMaxYMax slice" fill="none"><defs>
+ <clipPath id="ridge"><path d="${ridge}"/></clipPath><clipPath id="hill"><path d="${hill}"/></clipPath><clipPath id="front"><path d="${front}"/></clipPath>
+ <g id="pine" stroke="#555F49" stroke-width="1.25" stroke-linecap="round"><path d="M0 0V-51m0 3-3 9 3-2 3 3m-3-6-6 12 6-3 5 4m-5-10-8 15 8-4 8 5m-8-11-12 16 12-5 11 6m-11-9-15 16 15-5 14 5"/></g></defs>
+ <g stroke="#B39A67" stroke-width=".9">${rays}<circle cx="185" cy="78" r="30" fill="#EEE2BE"/><circle cx="185" cy="78" r="27" stroke-dasharray="1 3"/></g>
+ <g stroke="#9B9D84" stroke-width="1.1"><path d="M12 150q25-13 43-11t43-9l22-14 14 4 16-9 17 2 16-10 12 4 19-6 22 7 17-10 28 1 27-15 22 6"/><path d="M63 140q28-4 62-19m15 0 16-6m33-5 16-6m30 10 22-9"/></g>
+ <path d="${ridge}" fill="#E5E6D5" stroke="#929B83"/><g clip-path="url(#ridge)" stroke="#A8B099" stroke-width=".78">${contours(19, 4.4, 'M-18 165Q30 136 68 148Q104 160 143 132Q182 106 211 107Q252 113 287 86Q317 64 344 73')}</g>
+ <path d="${hill}" fill="#D6DCC8" stroke="#829177"/><g clip-path="url(#hill)" stroke="#99A58C" stroke-width=".85">${contours(14, 4.6, 'M-14 198Q59 192 109 158Q149 134 188 145Q238 166 276 142Q315 117 342 127')}</g>
+ <g>${[[215, 181, .6], [226, 181, .84], [244, 179, 1.1], [257, 177, .7], [280, 184, 1.55], [309, 188, 2.1], [329, 189, 1.6]].map(pine).join('')}</g>
+ <path d="${front}" fill="#C4CEB8" stroke="#818D76"/><g clip-path="url(#front)" stroke="#87967D" stroke-width="1">${contours(13, 4, 'M-12 217Q57 170 120 181Q171 198 215 175Q251 157 280 178Q313 193 342 174')}</g></svg>`;
+}
+
+// ---------- 화면 ----------
+
+function filtered() {
+  const q = state.query.trim().toLocaleLowerCase();
+  return state.items.filter(i => (!state.category || i.category === state.category)
+    && (!state.project || i.project === state.project)
+    && (!state.assignee || String(i.assignee_id ?? 'none') === state.assignee)
+    && (!q || [i.title, i.project, categories[i.category], member(i.assignee_id)?.name ?? ''].some(v => v.toLocaleLowerCase().includes(q))));
+}
+
+function renderSidebar() {
+  $('memberAvatar').innerHTML = avatar(me());
+  $('memberName').textContent = me()?.name ?? '팀원 없음';
+  $('member').innerHTML = options([...state.members.map(m => [m.id, `${m.name} · ${m.role}`]), ['add', '+ 새 팀원 추가…']], state.memberId);
+  $('sideViews').innerHTML = Object.entries(views).map(([id, [label, , symbol]]) => `<button class="nav" data-view="${id}" ${state.view === id ? 'aria-current="page"' : ''}>${icon(symbol)}${label}</button>`).join('');
+  $('categories').innerHTML = Object.entries(categories).map(([id, label]) => `<button class="nav ${id}" data-category="${id}" aria-pressed="${state.category === id}"><i class="dot"></i>${label}<span class="count">${state.items.filter(i => i.category === id && isOpen(i)).length}</span></button>`).join('');
+}
+
+function renderHero() {
+  const d = state.devotional;
+  const day = `Day ${pad(d.day_number)} / ${d.total_days}`;
+  const start = dots(d.cycle_start_date);
+  $('heroMeta').textContent = {
+    upcoming: `${start} 시작 예정 · ${day} 미리보기 · ${d.reading.reference}`,
+    active: `${start} 시작 · ${day}${d.cycle > 1 ? ` · ${d.cycle}회차` : ''} · ${d.reading.reference}`,
+    completed: `${start} 시작 · ${d.total_days}일 완주 · ${d.reading.reference}`,
+  }[d.status];
+  $('startBadge').hidden = d.status === 'active';
+  $('startBadge').textContent = d.message;
+  $('heroVerse').textContent = d.reading.verse;
+  $('heroPrompt').textContent = d.reading.team_prompt;
+  $('checkStack').innerHTML = d.checkins.map(avatar).join('');
+  $('checkCount').textContent = d.checkins.length ? `팀원 ${d.checkins.length}명 체크인` : '아직 체크인한 팀원이 없어요';
+  const done = checkedToday();
+  $('checkButton').innerHTML = icon('check') + (done ? '확인 완료' : '아멘 · 확인');
+  $('checkButton').disabled = done;
+}
+
+function renderAlarmPill() {
+  const { settings } = state;
+  if (!settings) return;
+  $('alarmPill').dataset.on = settings.alarm_enabled;
+  $('alarmLabel').textContent = `매일 ${settings.alarm_time} 잠언 알람 ${settings.alarm_enabled ? 'ON' : 'OFF'}`;
+  $('previewLabel').textContent = `${settings.alarm_time} 팝업 미리보기`;
+  renderClock();
+}
+
+function renderClock() {
+  const { date, time, seconds } = kst();
+  const [y, m, d] = date.split('-').map(Number);
+  $('clock').textContent = `${y}년 ${m}월 ${d}일 ${WEEKDAYS[utc(date).getUTCDay()]}요일 · ${time}:${seconds}`;
+  const next = nextAlarm(state.settings, engine.beforeStart);
+  const left = next ? formatLeft(next - kstNow()) : '';
+  $('alarmCountdown').textContent = left && `· ${left}`;
+  $('alarmPill').title = left ? `다음 알람까지 ${left} · 눌러서 설정` : '눌러서 알람 설정';
+  const label = $('settingsCountdown');
+  if (label) label.textContent = left ? `다음 알람까지 ${left}` : state.settings.alarm_enabled ? '예정된 알람이 없습니다' : '알람이 꺼져 있습니다';
+}
+const kstNow = () => { const t = kst(); return Date.parse(`${t.date}T${t.time}:${t.seconds}+09:00`); };
+
+function render() {
+  if (!state.ready) return;
+  // 실시간 갱신으로 다시 그려도 키보드 포커스를 잃지 않게 한다.
+  const focused = document.activeElement?.closest('#view,#strip,#sideViews,#categories,#tabs') && document.activeElement;
+  const marker = focused && [...focused.attributes].filter(a => a.name.startsWith('data-'))
+    .map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join('');
+  const region = focused && focused.closest('#view,#strip,#sideViews,#categories,#tabs').id;
+
+  renderSidebar();
+  renderHero();
+  renderAlarmPill();
+  $('crumb').textContent = $('pageTitle').textContent = views[state.view][0];
+  $('overview').hidden = state.view !== 'board';
+  $('tabs').innerHTML = Object.entries(views).map(([id, [, label, symbol]]) => `<button class="tab" data-view="${id}" ${state.view === id ? 'aria-current="page"' : ''}>${icon(symbol)}${label}</button>`).join('');
+  const hard = state.items.filter(i => i.category === 'cutoff' && isOpen(i) && dayDiff(i.due_date, today()) >= 0 && dayDiff(i.due_date, today()) <= 3);
+  $('strip').innerHTML = hard.map(i => `<button class="cut-card" data-item="${i.id}"><span class="dd">${countdown(i.due_date)}</span><strong>${esc(i.title)}</strong><span class="cut-meta">${esc(i.project)} · ${shortDate(i.due_date)} ${esc(i.due_time)}</span></button>`).join('') || '<p class="empty">3일 이내 커트라인이 없습니다.</p>';
+  renderView();
+
+  if (marker) $(region).querySelector(marker)?.focus({ preventScroll: true });
+}
+
+function task(i) {
+  const late = isOpen(i) && i.due_date < today();
+  return `<button class="task ${i.status}" data-item="${i.id}">${tag(i.category)}<strong>${esc(i.title)}</strong><span class="project">${esc(i.project)}</span><span class="task-foot"><span class="flex">${icon(i.status === 'done' ? 'check' : 'calendar')}${shortDate(i.due_date)} · ${esc(i.due_time)}</span>${late ? `<span class="dd">${countdown(i.due_date)}</span>` : ''}${avatar(member(i.assignee_id))}</span></button>`;
+}
+
+function listRow(i) {
+  const done = i.status === 'done';
+  return `<div class="list-row ${i.status}"><button class="tick" data-toggle="${i.id}" aria-pressed="${done}" aria-label="${esc(i.title)} 완료">${icon('check')}</button>
+ <button class="list-main" data-item="${i.id}">${tag(i.category)}<span><strong>${esc(i.title)}</strong><small>${esc(i.project)} · ${statuses[i.status]}</small></span>${done ? '<span></span>' : `<span class="dd">${countdown(i.due_date)}</span>`}<small class="when">${shortDate(i.due_date)} · ${esc(i.due_time)}</small>${avatar(member(i.assignee_id))}</button></div>`;
+}
+
+function viewHead(title, aside = '') {
+  const active = state.category || state.query || state.project || state.assignee;
+  const reset = active && state.view !== 'readings' ? `<button class="filterreset" data-action="reset">${state.category ? `${categories[state.category]} · ` : ''}필터 해제</button>` : '';
+  return `<div class="viewhead"><div class="flex wrap"><h2 id="viewTitle">${title}</h2>${reset}</div>${aside}</div>`;
+}
+
+function filterControls() {
+  return `<select data-filter="project" aria-label="프로젝트 필터">${options([['', '모든 프로젝트'], ...projects().map(p => [p, p])], state.project)}</select>
+ <select data-filter="assignee" aria-label="담당자 필터">${options([['', '모든 담당자'], ...state.members.map(m => [m.id, m.name]), ['none', '미지정']], state.assignee)}</select>`;
+}
+
+function renderView() {
+  const list = filtered();
+  const html = { board: boardView, calendar: calendarView, cutoffs: cutoffView, readings: readingsView }[state.view](list);
+  $('view').innerHTML = html;
+}
+
+function boardView(list) {
+  const layout = `<div class="segment" role="group" aria-label="보기 방식"><button data-layout="board" aria-pressed="${state.layout === 'board'}">보드</button><button data-layout="list" aria-pressed="${state.layout === 'list'}">목록</button></div>`;
+  const head = viewHead('팀 일정 보드', `<div class="filters"><span class="meta">전체 ${list.length}개 일정</span>${filterControls()}${layout}</div>`);
+  if (state.layout === 'list') {
+    const ordered = [...list.filter(isOpen), ...list.filter(i => !isOpen(i))];
+    return `${head}<div class="list">${ordered.map(listRow).join('') || '<p class="empty">일정이 없습니다</p>'}</div>`;
+  }
+  return `${head}<div class="board">${Object.entries(statuses).map(([id, label]) => {
+    const group = list.filter(i => i.status === id);
+    return `<section class="lane ${id}"><h3 class="lane-title"><i class="dot"></i>${label}<span class="count">${group.length}</span><button class="iconbtn" data-new-status="${id}" aria-label="${label} 일정 추가">${icon('plus')}</button></h3>${group.map(task).join('') || '<p class="empty">일정이 없습니다</p>'}</section>`;
+  }).join('')}</div>`;
+}
+
+function calendarView(list) {
+  const first = new Date(Date.UTC(state.year, state.month, 1)).getUTCDay();
+  const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
+  const cells = Array.from({ length: Math.ceil((first + last) / 7) * 7 }, (_, n) => {
+    const day = n - first + 1;
+    if (day < 1 || day > last) return '<div class="daycell outside"></div>';
+    const key = `${state.year}-${pad(state.month + 1)}-${pad(day)}`;
+    const chips = list.filter(i => i.due_date === key).map(i => `<button class="calchip ${i.category}" data-item="${i.id}" title="${esc(i.title)}" aria-label="${categories[i.category]} · ${esc(i.title)}">${esc(i.title)}</button>`).join('');
+    return `<div class="daycell ${key === today() ? 'today' : ''}"><button class="daynum" data-new-date="${key}" aria-label="${key} 일정 추가">${day}</button>${chips}</div>`;
+  }).join('');
+  return `${viewHead(`${state.year}년 ${state.month + 1}월`, `<div class="filters">${filterControls()}<button class="iconbtn" data-month="-1" aria-label="이전 달">${icon('left')}</button><button class="btn" data-action="today">오늘</button><button class="iconbtn" data-month="1" aria-label="다음 달">${icon('right')}</button></div>`)}<div class="month">${Array.from(WEEKDAYS, x => `<div class="weekday">${x}</div>`).join('')}${cells}</div>`;
+}
+
+function cutoffView(list) {
+  const visible = new Set(list.map(i => i.project));
+  const cuts = state.items.filter(i => i.category === 'cutoff' && visible.has(i.project));
+  return `${viewHead('프로젝트별 마감', `<div class="filters"><span class="meta">마감일 빠른 순</span>${filterControls()}</div>`)}<div class="project-table"><div class="pr-row head"><span>프로젝트</span><span>일정 완료율</span><span>마감 일시</span><span>D-Day</span></div>${cuts.map(i => {
+    const group = state.items.filter(t => t.project === i.project);
+    const done = group.filter(t => !isOpen(t)).length;
+    const pct = Math.round(done / group.length * 100);
+    return `<button class="pr-row" data-item="${i.id}"><span><strong>${esc(i.project)}</strong><small>${esc(i.title)}</small></span><span><small>${pct}% · ${done}/${group.length}</small><span class="progress"><i style="width:${pct}%"></i></span></span><span>${shortDate(i.due_date)} · ${esc(i.due_time)}</span><span class="dd">${isOpen(i) ? countdown(i.due_date) : '완료'}</span></button>`;
+  }).join('') || '<p class="empty">해당하는 커트라인이 없습니다.</p>'}</div>`;
+}
+
+function readingsView() {
+  const { calendar, devotional } = state;
+  const mine = calendar.days.filter(d => checkedBy(d.checkins, state.memberId)).length;
+  const passed = calendar.days.filter(d => d.state !== 'upcoming').length;
+  const journey = `<div class="journey"><span>${esc(devotional.message)}</span><span class="progress"><i style="width:${Math.round(passed / calendar.total_days * 100)}%"></i></span><span>${esc(me()?.name)}님 ${mine}일 확인</span></div>`;
+  const status = d => {
+    if (checkedBy(d.checkins, state.memberId)) return d.state === 'today' ? '오늘 · 확인 완료' : '확인 완료';
+    return { today: '오늘', past: '지난 말씀', upcoming: '예정' }[d.state];
+  };
+  return `${viewHead('잠언 읽기 달력', `<span class="meta">${dots(calendar.start_date)} – ${dots(calendar.end_date)}${calendar.cycle > 1 ? ` · ${calendar.cycle}회차` : ''}</span>`)}${journey}<div class="days">${calendar.days.map(d => `<button class="day-card ${d.state === 'today' ? 'current' : ''} ${checkedBy(d.checkins, state.memberId) ? 'checked' : ''}" data-day="${d.day_number}"><small>Day ${pad(d.day_number)} · ${shortDate(d.date)} (${d.weekday})</small><strong>${esc(d.reference)}</strong><span>${esc(d.theme)}</span>${d.checkin_count ? `<span class="team">팀원 ${d.checkin_count}명 체크인</span>` : ''}<small>${status(d)}</small></button>`).join('')}</div>`;
+}
+
+// ---------- 대화상자 · 안내 ----------
+
+const dialogStack = [];
+const toast = $('toast');
+const banners = $('banners');
+
+/** 모달이 열리면 바깥 요소는 조작할 수 없으므로, 알림 영역을 가장 위 모달로 옮긴다. */
+function hostNotices() {
+  const host = dialogStack[dialogStack.length - 1] || document.body;
+  for (const element of [banners, toast]) if (element.parentNode !== host) host.append(element);
+}
+
+function show(dialog) {
+  if (!dialog.open) {
+    dialog.showModal();
+    dialogStack.push(dialog);
+  }
+  hostNotices();
+}
+
+document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('close', () => {
+  if (dialog.open) return; // 닫히자마자 다시 열린 경우
+  const index = dialogStack.indexOf(dialog);
+  if (index >= 0) dialogStack.splice(index, 1);
+  hostNotices();
+  if (dialog.id === 'drawer') { flushDrawer(); state.itemId = null; }
+  if (dialog.id === 'alarm') { state.reading = null; stopFlash(); }
+}));
+
+let toastTimer;
+function notify(message, duration = 2600) {
+  clearTimeout(toastTimer);
+  toast.textContent = message;
+  toastTimer = setTimeout(() => { toast.textContent = ''; }, duration);
+}
+
+// ---------- 잠언 모달 ----------
+
+/** mode: alarm | missed | snooze | test | open, day를 주면 달력의 해당 날짜를 연다. */
+function openReading({ mode = 'open', day = null, blocked = false } = {}) {
+  if (!state.ready) return;
+  const d = state.devotional;
+  const entry = day && state.calendar.days[day - 1];
+  const isToday = !entry || entry.state === 'today';
+  const reading = isToday ? d.reading : entry;
+  const number = isToday ? d.day_number : entry.day_number;
+  const preview = !isToday && entry.state === 'upcoming';
+  const target = isToday ? d.date : entry.date;
+  const time = state.settings.alarm_time;
+  const shownDate = isToday && d.status === 'upcoming' ? d.start_date : target;
+  const title = isToday ? (mode === 'missed' ? `오늘 아침 ${time} 말씀이 도착했어요` : `${time} 아침 잠언`) : entry.theme;
+  // 이미 열려 있는 팝업을 다시 그릴 때 쓰던 메모를 보존한다.
+  const note = $('alarm').open && state.reading?.date === target ? $('readingNote')?.value ?? '' : '';
+  state.reading = { date: target, preview };
+  $('alarm').innerHTML = `${closeButton()}<div class="alarm-icon">${icon('sunrise')}</div>
+ ${isToday && d.status !== 'active' ? `<span class="startbadge">${esc(d.message)}</span>` : ''}
+ <div class="hero-meta">Day ${pad(number)} / ${d.total_days} · ${dots(shownDate)}</div><h2 id="alarmTitle">${esc(title)}</h2>
+ <div class="hero-kicker" style="justify-content:center;margin-top:8px">${esc(reading.reference)}</div><blockquote class="verse">${esc(reading.verse)}</blockquote><p class="prompt">${esc(reading.team_prompt)}</p>
+ ${blocked ? `<button class="btn soundon" data-action="sound-on" style="margin-inline:auto">${icon('bell')}소리 켜기</button>` : ''}
+ ${preview ? '' : '<input class="input" id="readingNote" maxlength="300" aria-label="한 줄 묵상" placeholder="한 줄 묵상 남기기 (선택)">'}
+ <div class="actions">${preview ? '<button class="btn" data-close>달력으로 돌아가기</button>'
+    : `${isToday ? '<button class="btn" data-snooze="5">5분 뒤 다시 알림</button><button class="btn" data-snooze="10">10분 뒤</button>' : ''}<button class="btn primary" data-action="amen">${icon('check')}아멘, 확인했어요</button>`}</div>
+ <div class="reading-people" id="readingPeople"></div>`;
+  if (note) $('readingNote').value = note;
+  renderReadingPeople();
+  show($('alarm'));
+  if (!preview) $('alarm').querySelector('[data-action=amen]').focus();
+}
+
+function checkinsOf(date) {
+  if (date === state.devotional.date) return state.devotional.checkins;
+  return state.calendar.days.find(d => d.date === date)?.checkins ?? [];
+}
+
+function renderReadingPeople() {
+  const box = $('readingPeople');
+  if (!box || !state.reading) return;
+  const people = checkinsOf(state.reading.date);
+  box.innerHTML = people.length ? `<span class="stack">${people.map(avatar).join('')}</span>${people.filter(c => c.note).map(c => `<p><strong>${esc(c.member_name)}</strong> ${esc(c.note)}</p>`).join('')}` : '';
+}
+
+async function checkin(date, note = '') {
+  const person = me();
+  if (!person) return false;
+  const saved = await attempt(() => api('/api/devotional/checkin', 'POST', { member_id: person.id, target_date: date, note }));
+  if (!saved) return false;
+  engine.clearSnooze();
+  notify(`${person.name}님의 말씀 확인을 기록했어요.`);
+  await attempt(refreshDevotional);
+  return true;
+}
+
+// ---------- 알람 설정 ----------
+
+function openSettings() {
+  if (!state.ready) return;
+  const s = state.settings;
+  const permission = notificationState();
+  const toggle = (name, label, hint, on) => `<label class="setrow"><span>${label}${hint ? `<small>${hint}</small>` : ''}</span><input class="switch" type="checkbox" role="switch" name="${name}" ${on ? 'checked' : ''}></label>`;
+  const permissionText = {
+    granted: '허용됨', denied: '차단됨 — 브라우저의 사이트 설정에서 바꿀 수 있어요',
+    default: '아직 허용하지 않았어요', unsupported: 'localhost 또는 HTTPS 주소에서만 쓸 수 있어요',
+  }[permission];
+  $('settings').innerHTML = `${closeButton()}<h2 id="settingsTitle">알람 설정</h2><p class="muted small" id="settingsCountdown"></p>
+ <form id="settingsForm"><h3>팀 공통 설정</h3><p>저장하면 모든 팀원에게 적용됩니다.</p>
+ ${toggle('alarm_enabled', '매일 잠언 알람', '', s.alarm_enabled)}
+ <label class="setrow"><span>알람 시각 <small>한국 시간 기준</small></span><input class="input" type="time" name="alarm_time" value="${esc(s.alarm_time)}" required></label>
+ <label class="setrow"><span>시작일 <small>이날이 잠언 1장입니다</small></span><input class="input" type="date" name="start_date" value="${esc(s.start_date)}" min="2000-01-01" max="2099-12-31" required></label>
+ ${toggle('sound_enabled', '알람 소리', '', s.sound_enabled)}
+ ${toggle('auto_loop', '31일 뒤 자동 순환', '잠언 1장부터 다시 시작합니다', s.auto_loop)}
+ <div class="actions"><button class="btn primary">팀 설정 저장</button></div></form>
+ <h3>이 브라우저</h3><p>바꾸면 바로 적용되며 이 기기에만 저장됩니다.</p>
+ <label class="setrow"><span>소리 크기</span><input type="range" id="volume" min="0" max="1" step="0.05" value="${getVolume()}"></label>
+ <label class="setrow"><span>시작일 전에도 팝업 띄우기<small>시작 전에 매일 알람을 시험합니다</small></span><input class="switch" type="checkbox" role="switch" id="beforeStart" ${engine.beforeStart ? 'checked' : ''}></label>
+ <div class="setrow"><span>브라우저 알림<small>${permissionText}</small></span>${permission === 'default' ? '<button class="btn" data-action="permission">알림 허용</button>' : ''}</div>
+ <div class="actions"><button class="btn" data-action="sound-test">${icon('bell')}소리 테스트</button><button class="btn" data-action="verse-test">${icon('sunrise')}${esc(s.alarm_time)} 잠언 알람 지금 테스트</button></div>`;
+  show($('settings'));
+  renderClock();
+}
+
+// ---------- 일정 작성 ----------
+
+function openEntry(status = 'todo', date = today()) {
+  if (!state.ready) return;
+  $('entry').innerHTML = `${closeButton()}<h2 id="entryTitle">새 일정</h2><form id="entryForm"><div class="formgrid">
+ <label class="full">일정 제목<input class="input" name="title" autofocus required maxlength="100"></label>
+ <label>카테고리<select class="input" name="category">${objectOptions(categories, state.category || 'upload')}</select></label>
+ <label>담당 팀원<select class="input" name="assignee_id">${memberOptions(state.memberId)}</select></label>
+ <label class="full">프로젝트<input class="input" name="project" list="entryProjects" value="${esc(state.project || '공통')}" required maxlength="70">${projectList('entryProjects')}</label>
+ <label>마감일<input class="input" type="date" name="due_date" value="${esc(date)}" min="2000-01-01" max="2099-12-31" required></label><label>마감 시각<input class="input" type="time" name="due_time" value="18:00" required></label>
+ <label>상태<select class="input" name="status">${objectOptions(statuses, status)}</select></label><label>우선순위<select class="input" name="priority">${objectOptions(priorities, 'normal')}</select></label>
+ <label class="full">일정 알람<select class="input" name="alarm">${options(Object.entries(alarmChoices).filter(([k]) => k !== 'custom'), '30')}</select></label>
+ <label class="full">메모<textarea class="input" name="description" maxlength="5000"></textarea></label>
+ </div><div class="actions"><button class="btn" type="button" data-close>취소</button><button class="btn primary">일정 추가</button></div></form>`;
+  show($('entry'));
+}
+
+function openMemberForm() {
+  $('entry').innerHTML = `${closeButton()}<h2 id="entryTitle">새 팀원</h2><form id="memberForm"><div class="formgrid">
+ <label>이름<input class="input" name="name" autofocus required maxlength="20"></label><label>역할<input class="input" name="role" maxlength="30" placeholder="팀원"></label>
+ <div class="full swatches" role="radiogroup" aria-label="아바타 색상">${Object.entries(palette).map(([ink, background], n) => `<label><input type="radio" name="avatar_color" value="${ink}" aria-label="색상 ${n + 1}" ${n === state.members.length % 8 ? 'checked' : ''}><span class="avatar" style="--av-ink:${ink};--av-bg:${background}">가</span></label>`).join('')}</div>
+ </div><div class="actions"><button class="btn" type="button" data-close>취소</button><button class="btn primary">팀원 추가</button></div></form>`;
+  show($('entry'));
+}
+
+// ---------- 일정 알람 값 변환 ----------
+
+const wallMs = stamp => Date.parse(`${stamp}:00Z`);
+const minutesBefore = (date, time, minutes) => new Date(wallMs(`${date}T${time}`) - minutes * 60000).toISOString().slice(0, 16);
+
+function alarmChoice(item) {
+  if (!item.alarm_enabled) return 'off';
+  const lead = (wallMs(`${item.due_date}T${item.due_time}`) - wallMs(item.effective_alarm_at)) / 60000;
+  return [10, 30, 60].includes(lead) ? String(lead) : 'custom';
+}
+
+function alarmPatch(choice, item) {
+  if (choice === 'off') return { alarm_enabled: false };
+  if (choice === '30') return { alarm_enabled: true, alarm_at: null };
+  return { alarm_enabled: true, alarm_at: minutesBefore(item.due_date, item.due_time, Number(choice)) };
+}
+
+// ---------- 상세 드로어 ----------
+
+function openDrawer(id) {
+  const item = findItem(id);
+  if (!item) return;
+  if ($('drawer').open) flushDrawer();
+  state.itemId = id;
+  state.comments = [];
+  state.customAlarm = false;
+  const property = (name, value) => `<dt>${name}</dt><dd>${value}</dd>`;
+  const select = (label, key, choices) => `<select class="input" data-property="${key}" aria-label="${label}">${choices}</select>`;
+  $('drawer').innerHTML = `${closeButton()}<span id="drawerTag"></span><h2 class="sr" id="drawerTitle">일정 상세</h2>
+ <textarea class="title-input" data-property="title" rows="1" maxlength="100" aria-label="일정 제목"></textarea><dl class="props">
+ ${property('카테고리', select('카테고리', 'category', objectOptions(categories)))}
+ ${property('프로젝트', `<input class="input" data-property="project" list="drawerProjects" maxlength="70" aria-label="프로젝트">${projectList('drawerProjects')}`)}
+ ${property('담당 팀원', select('담당 팀원', 'assignee_id', memberOptions()))}
+ ${property('상태', select('상태', 'status', objectOptions(statuses)))}
+ ${property('우선순위', select('우선순위', 'priority', objectOptions(priorities)))}
+ ${property('마감 일시', '<div class="pair"><input class="input" type="date" data-property="due_date" min="2000-01-01" max="2099-12-31" aria-label="마감일"><input class="input" type="time" data-property="due_time" aria-label="마감 시각"></div>')}
+ ${property('일정 알람', `${select('일정 알람', 'alarm', objectOptions(alarmChoices))}<input class="input" type="datetime-local" data-property="alarm_at" aria-label="알람 일시" style="margin-top:6px" hidden>`)}
+ </dl><hr class="divider"><h3>상세 메모</h3><textarea class="input" data-property="description" maxlength="5000" placeholder="아직 작성된 메모가 없습니다." aria-label="상세 메모"></textarea>
+ <h3>체크리스트 <span class="muted small" id="checkProgress"></span></h3><div id="checklist"></div>
+ <form class="inline-form" id="checklistForm"><input class="input grow" name="text" aria-label="체크리스트 항목" placeholder="할 일 추가…" required maxlength="200"><button class="btn">추가</button></form>
+ <hr class="divider"><h3>팀 댓글 <span class="muted small" id="commentCount"></span></h3><div id="commentList"></div>
+ <form id="commentForm" class="inline-form"><input class="input grow" name="body" aria-label="팀 댓글" placeholder="팀 댓글 작성…" required maxlength="500"><button class="btn" type="submit">등록</button></form>
+ <hr class="divider"><button class="btn danger" data-action="delete">일정 삭제</button>`;
+  show($('drawer'));
+  syncDrawer();
+  renderComments();
+  loadComments(id);
+}
+
+function drawerValues(item) {
+  return {
+    title: item.title, category: item.category, project: item.project, assignee_id: String(item.assignee_id ?? ''),
+    status: item.status, priority: item.priority, due_date: item.due_date, due_time: item.due_time,
+    alarm: alarmChoice(item), alarm_at: item.effective_alarm_at, description: item.description,
+  };
+}
+
+/** 서버 값을 드로어에 반영한다. 지금 입력 중인 칸은 건드리지 않는다. */
+function syncDrawer() {
+  const item = findItem(state.itemId);
+  if (!item || !$('drawer').open) return;
+  const values = drawerValues(item);
+  if (state.customAlarm && item.alarm_enabled) values.alarm = 'custom';
+  const focusedId = document.activeElement?.id;
+  $('drawerTag').innerHTML = tag(item.category);
+  $('drawer').querySelectorAll('[data-property]').forEach(field => {
+    const key = field.dataset.property;
+    if (key === 'alarm_at') field.hidden = values.alarm !== 'custom';
+    if (key === 'assignee_id' && field !== document.activeElement) field.innerHTML = memberOptions(item.assignee_id);
+    const editing = field === document.activeElement && field.dataset.saved !== undefined && field.value !== field.dataset.saved;
+    if (!editing) field.value = values[key];
+    field.dataset.saved = values[key];
+  });
+  growTitle();
+  const done = item.checklist.filter(c => c.done).length;
+  $('checkProgress').textContent = item.checklist.length ? `${done}/${item.checklist.length}` : '';
+  $('checklist').innerHTML = item.checklist.map((c, n) => `<div class="check ${c.done ? 'done' : ''}"><input type="checkbox" id="check${n}" data-check="${n}" ${c.done ? 'checked' : ''}><span><label for="check${n}">${esc(c.text)}</label></span><button class="iconbtn" data-uncheck="${n}" aria-label="${esc(c.text)} 항목 삭제">${icon('x')}</button></div>`).join('');
+  if (focusedId?.startsWith('check')) $(focusedId)?.focus();
+}
+
+function growTitle() {
+  const title = $('drawer').querySelector('.title-input');
+  if (!title) return;
+  title.style.height = 'auto';
+  title.style.height = `${title.scrollHeight + 2}px`;
+}
+
+function fieldPatch(key, value, item) {
+  if (key === 'assignee_id') return { assignee_id: value ? Number(value) : null };
+  if (key === 'alarm') return value === 'custom' ? { alarm_enabled: true, alarm_at: item.effective_alarm_at } : alarmPatch(value, item);
+  if (key === 'alarm_at') return { alarm_enabled: true, alarm_at: value };
+  return { [key]: value };
+}
+
+async function patchItem(id, patch, message) {
+  const result = await attempt(() => api(`/api/items/${id}`, 'PATCH', patch));
+  if (result) {
+    upsertItem(result.item);
+    render();
+    if (message) notify(message);
+  }
+  syncDrawer();
+  engine.checkItems();
+  return result;
+}
+
+async function saveField(field) {
+  const item = findItem(state.itemId);
+  const key = field.dataset.property;
+  const value = key === 'title' || key === 'project' ? field.value.trim() : field.value;
+  if (!item) return;
+  if (key === 'alarm') {
+    state.customAlarm = value === 'custom';
+    if (state.customAlarm && item.alarm_enabled) {
+      // 시각은 그대로 두고 입력 칸만 연다.
+      syncDrawer();
+      $('drawer').querySelector('[data-property=alarm_at]').focus();
+      return;
+    }
+  }
+  if ((!value && ['title', 'due_date', 'due_time', 'alarm_at'].includes(key)) || !field.checkValidity()) {
+    field.value = field.dataset.saved;
+    return;
+  }
+  if (value === field.dataset.saved) return;
+  field.dataset.saved = value;
+  await patchItem(item.id, fieldPatch(key, value, item));
+}
+
+/** 포커스가 남은 채 닫혀도 글을 잃지 않게 저장한다. */
+function flushDrawer() {
+  if (!findItem(state.itemId)) return;
+  $('drawer').querySelectorAll('textarea[data-property],input[data-property]:not([hidden])').forEach(field => {
+    if (field.value !== field.dataset.saved) saveField(field);
+  });
+}
+
+async function loadComments(id) {
+  const result = await attempt(() => api(`/api/items/${id}/comments`));
+  if (result && state.itemId === id) {
+    state.comments = result.comments;
+    renderComments();
+  }
+}
+
+function addComment(comment) {
+  if (comment.item_id !== state.itemId || state.comments.some(c => c.id === comment.id)) return;
+  state.comments.push(comment);
+  renderComments();
+}
+
+function renderComments() {
+  if (!$('commentList')) return;
+  $('commentCount').textContent = state.comments.length || '';
+  $('commentList').innerHTML = state.comments.map(c => `<div class="comment">${avatar(c.member_name ? c : null)}<div><strong>${esc(c.member_name ?? '알 수 없음')}</strong><time>${shortDate(c.created_at.slice(0, 10))} ${esc(c.created_at.slice(11, 16))}</time><p>${esc(c.body)}</p></div></div>`).join('') || '<p class="small muted">첫 댓글을 남겨 주세요.</p>';
+}
+
+let disarmTimer;
+async function deleteItem(button) {
+  if (!('armed' in button.dataset)) {
+    button.dataset.armed = '';
+    button.textContent = '한 번 더 누르면 삭제됩니다';
+    clearTimeout(disarmTimer);
+    disarmTimer = setTimeout(() => { delete button.dataset.armed; button.textContent = '일정 삭제'; }, 3500);
+    return;
+  }
+  clearTimeout(disarmTimer);
+  const id = state.itemId;
+  const result = await attempt(() => api(`/api/items/${id}`, 'DELETE'));
+  if (!result) return;
+  removeItem(id);
+  render();
+  engine.checkItems();
+}
+
+// ---------- 일정 알람 배너 ----------
+
+function renderBanners(items) {
+  banners.innerHTML = items.slice(0, 4).map(i => `<div class="banner ${i.category}">${tag(i.category)}<strong>${esc(i.title)}</strong><small>${esc(i.project)} · 마감 ${shortDate(i.due_date)} ${esc(i.due_time)} · ${countdown(i.due_date)}</small>
+ <div class="actions"><button class="btn primary" data-ack="${i.id}">${icon('check')}확인</button><button class="btn" data-item-snooze="${i.id}">5분 뒤</button><button class="btn" data-item="${i.id}">일정 열기</button></div></div>`).join('')
+    + (items.length > 4 ? `<div class="banner"><small>일정 알람 ${items.length - 4}건이 더 있어요.</small></div>` : '');
+}
+
+async function ackAlarm(id) {
+  const result = await attempt(() => api(`/api/alarms/${id}/ack`, 'POST'));
+  if (!result) return;
+  upsertItem(result.item);
+  render();
+  engine.checkItems();
+}
+
+// ---------- 알람 엔진 연결 ----------
+
+let dayRetry;
+async function reloadDay() {
+  clearTimeout(dayRetry);
+  try { await refresh(); } catch { /* 아래에서 다시 시도 */ }
+  if (state.devotional?.date !== today()) dayRetry = setTimeout(reloadDay, 15000);
+}
+
+function openTarget(target) {
+  if (target.item) openDrawer(Number(target.item));
+  else openReading();
+}
+
+const engine = new AlarmEngine({
+  getState: () => state,
+  isDeleted: id => deletedIds.has(id),
+  onTick: () => { if (state.ready) renderClock(); },
+  onDayChange: reloadDay,
+  onVerse: openReading,
+  onItems: renderBanners,
+  onOpen: openTarget,
+  fetchDue: async () => (await api('/api/alarms/due')).alarms,
+});
+
+// ---------- 실시간 동기화 ----------
+
+function setOnline(online) {
+  $('online').dataset.state = online ? 'online' : 'offline';
+  $('onlineText').textContent = online ? '실시간 연결됨' : '재연결 중';
+}
+
+let source;
+let lastSignal = 0;
+
+function connect() {
+  source?.close();
+  source = new EventSource('/api/events');
+  lastSignal = Date.now();
+  const on = (name, handler) => source.addEventListener(name, event => {
+    lastSignal = Date.now();
+    handler(JSON.parse(event.data));
+  });
+  const itemChanged = ({ item }) => { upsertItem(item); render(); syncDrawer(); engine.checkItems(); };
+
+  // 연결될 때마다 전체를 다시 읽어 끊긴 동안의 변경을 채운다.
+  on('connected', data => { syncClock(data.server_time); setOnline(true); refresh().catch(() => {}); });
+  on('heartbeat', data => syncClock(data.server_time));
+  on('item_created', itemChanged);
+  on('item_updated', itemChanged);
+  on('item_deleted', ({ id }) => { removeItem(id); render(); engine.checkItems(); });
+  on('comment_created', ({ comment }) => addComment(comment));
+  on('member_created', ({ member: added }) => {
+    if (!member(added.id)) state.members.push(added);
+    render();
+    syncDrawer();
+  });
+  on('settings_updated', ({ settings }) => { applySettings(settings); attempt(refreshDevotional); });
+  on('devotional_checked_in', async () => {
+    await attempt(refreshDevotional);
+    renderReadingPeople();
+  });
+  source.onerror = () => {
+    setOnline(false);
+    if (source.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
+  };
+}
+
+// 절전에서 깨어나는 등 조용히 끊긴 연결은 20초 heartbeat가 멈춘 것으로 찾아낸다.
+setInterval(() => {
+  if (source?.readyState === EventSource.OPEN && Date.now() - lastSignal > 50000) { setOnline(false); connect(); }
+}, 10000);
+
+function applySettings(settings) {
+  engine.settingsChanged(state.settings, settings);
+  state.settings = settings;
+  renderAlarmPill();
+}
+
+// ---------- 이벤트 ----------
+
+function go(view) {
+  state.view = view;
+  if ($('mobileNav').open) $('mobileNav').close();
+  render();
+}
+
+function resetFilters() {
+  Object.assign(state, { query: '', category: '', project: '', assignee: '' });
+  $('search').value = '';
+}
+
+const desktop = window.matchMedia('(min-width:1121px)');
+function moveMenu() {
+  if (desktop.matches) {
+    if ($('mobileNav').open) $('mobileNav').close();
+    $('shell').prepend($('sidebar'));
+  } else $('mobileNav').prepend($('sidebar'));
+}
+
+const actions = {
+  menu: () => show($('mobileNav')),
+  settings: openSettings,
+  preview: () => openReading(),
+  new: () => openEntry(),
+  checkin: () => checkin(state.devotional.date),
+  amen: async () => {
+    const { date } = state.reading;
+    if (await checkin(date, $('readingNote').value)) $('alarm').close();
+  },
+  'sound-on': async button => { if (await chime(2)) button.remove(); },
+  'sound-test': async () => { if (!(await chime())) notify('브라우저가 소리를 막고 있어요. 사이트의 소리 설정을 확인해 주세요.', 5000); },
+  'verse-test': () => { $('settings').close(); engine.ringVerse('test'); },
+  permission: async () => { await requestNotifications(); openSettings(); },
+  today: () => { goToday(); renderView(); },
+  reset: () => { resetFilters(); render(); },
+  delete: deleteItem,
+};
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (!button) {
+    if (event.target instanceof HTMLDialogElement) {
+      const r = event.target.getBoundingClientRect();
+      if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) event.target.close();
+    }
+    return;
+  }
+  const d = button.dataset;
+  if ('close' in d) { button.closest('dialog').close(); return; }
+  if (!state.ready && d.action !== 'menu') return;
+  if (d.view) go(d.view);
+  else if (d.category) { state.category = state.category === d.category ? '' : d.category; go(state.view === 'readings' ? 'board' : state.view); }
+  else if (d.item) openDrawer(Number(d.item));
+  else if (d.day) openReading({ day: Number(d.day) });
+  else if (d.newStatus || d.newDate) openEntry(d.newStatus, d.newDate);
+  else if (d.layout) { state.layout = d.layout; store.set('selahplan_layout', d.layout); renderView(); }
+  else if (d.month) {
+    const date = new Date(Date.UTC(state.year, state.month + Number(d.month), 1));
+    state.year = date.getUTCFullYear();
+    state.month = date.getUTCMonth();
+    renderView();
+  } else if (d.toggle) {
+    const item = findItem(Number(d.toggle));
+    patchItem(item.id, { status: isOpen(item) ? 'done' : 'todo' });
+  } else if (d.ack) ackAlarm(Number(d.ack));
+  else if (d.itemSnooze) engine.snoozeItem(Number(d.itemSnooze), 5);
+  else if (d.snooze) {
+    engine.snoozeVerse(Number(d.snooze));
+    $('alarm').close();
+    notify(`${d.snooze}분 뒤에 아침 잠언을 다시 알려드릴게요.`);
+  } else if (d.uncheck) {
+    const item = findItem(state.itemId);
+    patchItem(item.id, { checklist: item.checklist.filter((_, n) => n !== Number(d.uncheck)) });
+  } else if (d.action) actions[d.action]?.(button);
+});
+
+document.addEventListener('change', event => {
+  const field = event.target;
+  const d = field.dataset;
+  if (field.id === 'member') {
+    if (field.value === 'add') { field.value = state.memberId; openMemberForm(); return; }
+    state.memberId = Number(field.value);
+    store.set('selahplan_member_id', field.value);
+    render();
+  } else if (field.id === 'beforeStart') { engine.beforeStart = field.checked; renderClock(); }
+  else if (d.filter) { state[d.filter] = field.value; renderView(); $('view').querySelector(`[data-filter=${d.filter}]`)?.focus(); }
+  else if (d.property) saveField(field);
+  else if (d.check) {
+    const item = findItem(state.itemId);
+    patchItem(item.id, { checklist: item.checklist.map((c, n) => (n === Number(d.check) ? { ...c, done: field.checked } : c)) });
+  }
+});
+
+const forms = {
+  async commentForm(form, data) {
+    if (!data.body.trim()) return;
+    const result = await attempt(() => api(`/api/items/${state.itemId}/comments`, 'POST', { member_id: state.memberId, body: data.body }));
+    if (!result) return;
+    addComment(result.comment);
+    form.reset();
+    form.elements.body.focus();
+  },
+  async checklistForm(form, data) {
+    const item = findItem(state.itemId);
+    if (!data.text.trim() || !item) return;
+    const saved = await patchItem(item.id, { checklist: [...item.checklist, { text: data.text, done: false }] });
+    if (saved) { form.reset(); form.elements.text.focus(); }
+  },
+  async entryForm(form, { alarm, ...data }) {
+    const body = { ...data, ...alarmPatch(alarm, data), assignee_id: data.assignee_id ? Number(data.assignee_id) : null, created_by: state.memberId };
+    const result = await attempt(() => api('/api/items', 'POST', body));
+    if (!result) return;
+    $('entry').close();
+    upsertItem(result.item);
+    // 방금 만든 일정이 필터에 가려지지 않게 한다.
+    if (!filtered().some(i => i.id === result.item.id)) resetFilters();
+    go(state.view === 'readings' ? 'board' : state.view);
+    engine.checkItems();
+    notify('팀 일정이 추가됐어요.');
+  },
+  async memberForm(form, data) {
+    const result = await attempt(() => api('/api/members', 'POST', data));
+    if (!result) return;
+    if (!member(result.member.id)) state.members.push(result.member);
+    state.memberId = result.member.id;
+    store.set('selahplan_member_id', String(result.member.id));
+    $('entry').close();
+    render();
+    notify(`${result.member.name}님이 팀에 합류했어요.`);
+  },
+  async settingsForm(form, data) {
+    const result = await attempt(() => api('/api/devotional/settings', 'PATCH', {
+      alarm_time: data.alarm_time.slice(0, 5), start_date: data.start_date,
+      ...Object.fromEntries(['alarm_enabled', 'sound_enabled', 'auto_loop'].map(name => [name, form.elements[name].checked])),
+    }));
+    if (!result) return;
+    applySettings(result.settings);
+    await attempt(refreshDevotional);
+    $('settings').close();
+    notify('알람 설정을 저장했어요.');
+  },
+};
+
+document.addEventListener('submit', async event => {
+  const form = event.target;
+  if (!Object.hasOwn(forms, form.id)) return;
+  event.preventDefault();
+  if (form.dataset.busy) return; // 두 번 눌러 중복 저장되는 것을 막는다.
+  form.dataset.busy = '1';
+  try { await forms[form.id](form, Object.fromEntries(new FormData(form))); } finally { delete form.dataset.busy; }
+});
+
+$('search').addEventListener('input', event => {
+  state.query = event.target.value;
+  if (!state.ready) return;
+  if (state.view === 'readings') go('board'); else renderView();
+});
+
+document.addEventListener('input', event => {
+  if (event.target.id === 'volume') setVolume(Number(event.target.value));
+  if (event.target.classList.contains('title-input')) growTitle();
+});
+
+document.addEventListener('keydown', event => {
+  if (event.target.classList?.contains('title-input') && event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    event.target.blur();
+    return;
+  }
+  if (event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]') || event.target.closest?.('input,textarea,select,[contenteditable]')) return;
+  // 한글 입력 상태에서도 동작하도록 물리 키를 본다.
+  const run = { Slash: () => $('search').focus(), KeyN: () => openEntry(), KeyB: () => openReading() }[event.code];
+  if (run) { event.preventDefault(); run(); }
+});
+
+for (const name of ['pointerdown', 'keydown']) document.addEventListener(name, unlockAudio, { once: true, capture: true });
+window.addEventListener('focus', () => { if (!$('alarm').open) stopFlash(); });
+desktop.addEventListener('change', moveMenu);
+
+// ---------- 시작 ----------
+
+$('icons').innerHTML = Object.entries(iconPaths).map(([name, path]) => `<symbol id="i-${name}" viewBox="0 0 24 24">${path}</symbol>`).join('');
+document.querySelectorAll('[data-i]').forEach(element => { element.outerHTML = icon(element.dataset.i); });
+moveMenu();
+landscape();
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('message', event => {
+    if (event.data?.type === 'notification-click' && state.ready) openTarget(event.data.target);
+  });
+}
+
+(async function start() {
+  while (!state.ready) {
+    try { await refresh(); } catch (error) {
+      $('view').innerHTML = `<p class="loading">${esc(error.message)}</p>`;
+      setOnline(false);
+      await new Promise(done => setTimeout(done, 3000));
+    }
+  }
+  connect();
+  engine.start();
+  const params = new URLSearchParams(location.search);
+  if (params.has('item') || params.has('alarm')) {
+    openTarget({ item: params.get('item') });
+    history.replaceState(null, '', '/');
+  }
+}());

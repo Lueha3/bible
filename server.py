@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""SelahPlan 서버. 외부 패키지 없이 `python3 server.py`로 실행한다."""
+import json
+import os
+import queue
+import re
+import sys
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from app import proverbs
+from app.db import ConflictError, Database, NotFoundError, ValidationError, _date
+from app.sse import Broker, format_event
+
+STATIC_ROOT = (Path(__file__).resolve().parent / "static").resolve()
+MAX_BODY = 256 * 1024
+HEARTBEAT_SECONDS = 20
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".json": "application/manifest+json; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+
+class HTTPError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+class SelahPlanServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, db, heartbeat=HEARTBEAT_SECONDS):
+        self.db = db
+        self.broker = Broker()
+        self.heartbeat = heartbeat
+        super().__init__(address, Handler)
+
+    def server_close(self):
+        self.broker.close()
+        super().server_close()
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+# ---------- API ----------
+
+def server_time():
+    return int(proverbs.now_kst().timestamp() * 1000)
+
+
+def today_response(db, target=None):
+    settings = db.get_settings()
+    payload = proverbs.today_payload(settings, target)
+    payload["checkins"] = db.list_checkins(payload["date"])
+    payload["settings"] = settings
+    payload["server_time"] = server_time()
+    return payload
+
+
+def calendar_response(db):
+    settings = db.get_settings()
+    calendar = proverbs.calendar_payload(settings)
+    by_date = {}
+    for checkin in db.list_checkins(calendar["start_date"], calendar["end_date"]):
+        by_date.setdefault(checkin["target_date"], []).append(checkin)
+    return proverbs.calendar_payload(settings, by_date)
+
+
+def api_bootstrap(ctx):
+    today = today_response(ctx.db)
+    return 200, {
+        "members": ctx.db.list_members(),
+        "items": ctx.db.list_items(),
+        "devotional": today,
+        "calendar": calendar_response(ctx.db),
+        "settings": today["settings"],
+        "checkins": today["checkins"],
+        "server_time": server_time(),
+    }
+
+
+def api_list_members(ctx):
+    return 200, {"members": ctx.db.list_members()}
+
+
+def api_create_member(ctx):
+    member = ctx.db.create_member(ctx.body)
+    ctx.publish("member_created", {"member": member})
+    return 201, {"member": member}
+
+
+def api_list_items(ctx):
+    keys = ("category", "status", "project", "assignee_id", "q")
+    return 200, {"items": ctx.db.list_items(**{k: ctx.query.get(k) for k in keys})}
+
+
+def api_create_item(ctx):
+    item = ctx.db.create_item(ctx.body)
+    ctx.publish("item_created", {"item": item})
+    return 201, {"item": item}
+
+
+def api_get_item(ctx, item_id):
+    return 200, {"item": ctx.db.get_item(item_id)}
+
+
+def api_update_item(ctx, item_id):
+    item = ctx.db.update_item(item_id, ctx.body)
+    ctx.publish("item_updated", {"item": item})
+    return 200, {"item": item}
+
+
+def api_delete_item(ctx, item_id):
+    ctx.db.delete_item(item_id)
+    ctx.publish("item_deleted", {"id": item_id})
+    return 200, {"deleted": True, "id": item_id}
+
+
+def api_list_comments(ctx, item_id):
+    return 200, {"comments": ctx.db.list_comments(item_id)}
+
+
+def api_create_comment(ctx, item_id):
+    comment = ctx.db.create_comment(item_id, ctx.body)
+    ctx.publish("comment_created", {"item_id": item_id, "comment": comment})
+    return 201, {"comment": comment}
+
+
+def api_today(ctx):
+    raw = ctx.query.get("date")
+    target = proverbs.parse_date(_date(raw, "날짜")) if raw else None
+    return 200, today_response(ctx.db, target)
+
+
+def api_calendar(ctx):
+    return 200, calendar_response(ctx.db)
+
+
+def api_settings(ctx):
+    return 200, {"settings": ctx.db.get_settings()}
+
+
+def api_update_settings(ctx):
+    settings = ctx.db.update_settings(ctx.body)
+    ctx.publish("settings_updated", {"settings": settings})
+    return 200, {"settings": settings}
+
+
+def api_checkin(ctx):
+    checkin = ctx.db.create_checkin(ctx.body)
+    ctx.publish("devotional_checked_in", {"checkin": checkin})
+    return 201, {"checkin": checkin}
+
+
+def api_due_alarms(ctx):
+    return 200, {"alarms": ctx.db.due_alarms(), "server_time": server_time()}
+
+
+def api_ack_alarm(ctx, item_id):
+    item = ctx.db.ack_alarm(item_id)
+    ctx.publish("item_updated", {"item": item})
+    return 200, {"item": item}
+
+
+_ID = r"([0-9]{1,15})"
+ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in (
+    ("GET", r"/api/bootstrap", api_bootstrap),
+    ("GET", r"/api/members", api_list_members),
+    ("POST", r"/api/members", api_create_member),
+    ("GET", r"/api/items", api_list_items),
+    ("POST", r"/api/items", api_create_item),
+    ("GET", r"/api/items/" + _ID, api_get_item),
+    ("PATCH", r"/api/items/" + _ID, api_update_item),
+    ("DELETE", r"/api/items/" + _ID, api_delete_item),
+    ("GET", r"/api/items/" + _ID + "/comments", api_list_comments),
+    ("POST", r"/api/items/" + _ID + "/comments", api_create_comment),
+    ("GET", r"/api/devotional/today", api_today),
+    ("GET", r"/api/devotional/calendar", api_calendar),
+    ("GET", r"/api/devotional/settings", api_settings),
+    ("PATCH", r"/api/devotional/settings", api_update_settings),
+    ("POST", r"/api/devotional/checkin", api_checkin),
+    ("GET", r"/api/alarms/due", api_due_alarms),
+    ("POST", r"/api/alarms/" + _ID + "/ack", api_ack_alarm),
+)]
+
+
+class Context:
+    def __init__(self, server, query, body):
+        self.db = server.db
+        self.publish = server.broker.publish
+        self.query = query
+        self.body = body
+
+
+# ---------- HTTP ----------
+
+def resolve_static(url_path):
+    """URL 경로를 static/ 안의 파일로만 바꾼다. 벗어나면 None."""
+    relative = unquote(url_path).lstrip("/") or "index.html"
+    if "\0" in relative or "\\" in relative:
+        return None
+    try:
+        path = (STATIC_ROOT / relative).resolve()
+        if path.is_relative_to(STATIC_ROOT) and path.is_file() and path.suffix in CONTENT_TYPES:
+            return path
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "SelahPlan"
+    sys_version = ""
+    timeout = 65
+    wbufsize = -1  # 헤더와 본문을 한 번에 보낸다. SSE는 직접 flush한다.
+
+    def do_GET(self):
+        self._dispatch()
+
+    do_HEAD = do_POST = do_PATCH = do_DELETE = do_GET
+
+    def log_message(self, fmt, *args):
+        if not os.environ.get("SELAHPLAN_QUIET"):
+            super().log_message(fmt, *args)
+
+    def _dispatch(self):
+        try:
+            url = urlsplit(self.path)
+            raw = self._read_body()
+            if url.path == "/api/events" and self.command == "GET":
+                self._serve_events()
+            elif url.path == "/api" or url.path.startswith("/api/"):
+                self._serve_api(url, raw)
+            elif self.command in ("GET", "HEAD"):
+                self._serve_static(url.path)
+            else:
+                raise HTTPError(405, "지원하지 않는 요청 방식입니다.")
+        except (HTTPError, ValidationError, NotFoundError, ConflictError) as error:
+            self._send_json(error.status, {"error": str(error)})
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        except Exception:
+            traceback.print_exc()
+            self.close_connection = True
+            self._send_json(500, {"error": "서버에서 요청을 처리하지 못했습니다."})
+
+    def _read_body(self):
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            raise HTTPError(411, "Content-Length가 필요합니다.")
+        raw = self.headers.get("Content-Length") or "0"
+        if not re.fullmatch(r"[0-9]{1,12}", raw):
+            self.close_connection = True
+            raise HTTPError(400, "Content-Length가 올바르지 않습니다.")
+        if int(raw) > MAX_BODY:
+            self.close_connection = True
+            raise HTTPError(413, "요청 본문이 너무 큽니다.")
+        return self.rfile.read(int(raw))
+
+    def _check_origin(self):
+        # 로그인이 없는 로컬 서버이므로, 다른 사이트(교차 출처·DNS 리바인딩)가 브라우저를 통해 쓰는 것을 막는다.
+        host = (self.headers.get("Host") or "").strip().lower()
+        if self.server.server_address[0] in ("127.0.0.1", "localhost", "::1"):
+            try:
+                hostname = urlsplit("http://" + host).hostname or ""
+            except ValueError:
+                hostname = ""
+            if hostname not in ("127.0.0.1", "localhost", "::1"):
+                raise HTTPError(403, "허용되지 않은 Host 헤더입니다.")
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc.lower() != host:
+            raise HTTPError(403, "다른 출처의 요청은 허용하지 않습니다.")
+
+    def _serve_api(self, url, raw):
+        allowed = False
+        for method, pattern, handler in ROUTES:
+            match = pattern.fullmatch(url.path)
+            if not match:
+                continue
+            allowed = True
+            if method != self.command:
+                continue
+            body = {}
+            if method != "GET":
+                self._check_origin()
+                if raw:
+                    try:
+                        body = json.loads(raw.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        raise HTTPError(400, "JSON 형식이 올바르지 않습니다.")
+                    if not isinstance(body, dict):
+                        raise HTTPError(400, "JSON 객체를 보내 주세요.")
+            query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+            context = Context(self.server, query, body)
+            status, payload = handler(context, *map(int, match.groups()))
+            self._send_json(status, payload)
+            return
+        if allowed:
+            raise HTTPError(405, "지원하지 않는 요청 방식입니다.")
+        raise HTTPError(404, "API를 찾을 수 없습니다.")
+
+    def _serve_static(self, url_path):
+        path = resolve_static(url_path)
+        if not path:
+            raise HTTPError(404, "파일을 찾을 수 없습니다.")
+        self._send(200, path.read_bytes(), CONTENT_TYPES[path.suffix], {
+            "Cache-Control": "no-cache",
+            "Content-Security-Policy": CSP,
+            "Referrer-Policy": "same-origin",
+        })
+
+    def _serve_events(self):
+        subscription = self.server.broker.subscribe()
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"retry: 3000\n\n" + format_event("connected", {"server_time": server_time()}))
+            self.wfile.flush()
+            while True:
+                try:
+                    message = subscription.get(timeout=self.server.heartbeat)
+                except queue.Empty:
+                    message = format_event("heartbeat", {"server_time": server_time()})
+                if message is None:
+                    return
+                self.wfile.write(message)
+                self.wfile.flush()
+        finally:
+            self.server.broker.unsubscribe(subscription)
+
+    def _send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
+
+    def _send(self, status, body, content_type, headers):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for key, value in headers.items():
+            self.send_header(key, value)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+
+def main():
+    host = os.environ.get("HOST") or "127.0.0.1"
+    port = int(os.environ.get("PORT") or 8787)
+    db = Database()
+    try:
+        server = SelahPlanServer((host, port), db)
+    except OSError as error:
+        sys.exit("서버를 시작하지 못했습니다 (%s:%d): %s\n다른 포트로 실행하려면: PORT=8788 python3 server.py"
+                 % (host, port, error))
+    shown = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
+    print("SelahPlan 실행 중 → http://%s:%d" % (shown, server.server_port), flush=True)
+    if host == "0.0.0.0":
+        print("같은 네트워크의 팀원은 http://<이 컴퓨터의 IP>:%d 로 접속하세요." % server.server_port, flush=True)
+    print("DB: %s · 종료: Ctrl+C" % db.path, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n종료합니다.")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

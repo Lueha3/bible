@@ -1,0 +1,111 @@
+# SelahPlan (셀라플랜)
+
+팀이 함께 쓰는 일정·커트라인 플래너입니다. 매일 아침 07:00(한국 시간)에 잠언을 한 장씩, 31일 동안 알려 줍니다.
+
+- 잠언 31일: **2026-12-13(1장) ~ 2027-01-12(31장)**, 이후 1장부터 자동 순환
+- Python 3.9 이상만 있으면 됩니다. pip·npm 패키지를 설치하지 않습니다.
+
+## 빠른 실행
+
+```bash
+python3 server.py
+```
+
+브라우저에서 <http://localhost:8787>을 엽니다. 첫 실행 때 `data/selahplan.db`와 예시 일정이 만들어지고, `Ctrl+C`로 종료합니다.
+
+| 환경변수 | 기본값 | 설명 |
+|---|---|---|
+| `HOST` | `127.0.0.1` | 접속을 받을 주소 |
+| `PORT` | `8787` | 포트 |
+| `SELAHPLAN_DB_PATH` | `data/selahplan.db` | SQLite DB 파일 |
+| `SELAHPLAN_NOW` | 없음 | 시험용 시작 시각(KST). 예: `2026-12-13T06:59:50` |
+
+예시 일정을 포함해 처음부터 다시 시작하려면 서버를 끄고 `data/selahplan.db*` 파일을 지우세요.
+
+## 팀과 함께 쓰기 (같은 네트워크)
+
+```bash
+HOST=0.0.0.0 python3 server.py
+```
+
+팀원은 `http://<서버 컴퓨터의 IP>:8787`로 접속합니다. macOS에서는 `ipconfig getifaddr en0`으로 IP를 확인할 수 있습니다.
+
+- **로그인 기능이 없습니다.** 주소를 아는 사람은 누구나 일정을 보고 바꿀 수 있으니 믿을 수 있는 네트워크에서만 쓰고, 인터넷에 직접 공개하지 마세요.
+- 브라우저 알림과 앱 설치는 브라우저 정책상 `localhost` 또는 HTTPS에서만 됩니다. `http://IP` 주소로 접속한 팀원에게는 팝업과 소리만 동작합니다.
+
+## 기능
+
+- **5가지 일정**: 업로드, 개발할 프로그램, 과제, 기획안, 프로젝트 커트라인
+- **4가지 화면**: 보드(목록 전환), 월간 캘린더, 프로젝트 커트라인, 잠언 31일
+- **상세 편집**: 담당자, 상태, 우선순위, 마감, 알람, 메모, 체크리스트, 댓글. 바꾸면 바로 저장됩니다.
+- **실시간 공유**: 다른 팀원의 변경과 말씀 확인이 새로고침 없이 나타납니다.
+- **단축키**: `N` 새 일정, `/` 검색, `B` 오늘의 말씀
+
+### 잠언 알람
+
+상단의 `매일 07:00 잠언 알람 ON`을 누르면 시각, 시작일, 소리, 자동 순환을 바꾸거나 **소리 테스트**와 **잠언 알람 지금 테스트**를 실행할 수 있습니다.
+
+- 앱이 열려 있으면 정해진 시각에 팝업과 차임벨이 울립니다.
+- 그 시각을 놓쳤다면, 그날 처음 앱을 열 때 팝업이 뜹니다. 이미 말씀을 확인했다면 뜨지 않습니다.
+- 5분·10분 뒤 다시 알림을 고를 수 있고, `아멘, 확인했어요`를 누르면 팀 화면에 표시됩니다.
+- 시작일 전에는 자동으로 뜨지 않습니다. 알람 설정의 `시작일 전에도 팝업 띄우기`로 미리 시험할 수 있습니다.
+- 브라우저는 페이지를 한 번 클릭하기 전까지 소리를 막을 수 있습니다. 이때는 팝업에 `소리 켜기` 버튼이 나타납니다.
+
+일정 알람은 기본으로 마감 30분 전에 울립니다. 한 명이 `확인`을 누르면 팀 전체에서 해제됩니다.
+
+## 브라우저를 꺼도 울리는 알람 (macOS)
+
+먼저 내용을 확인하고 알림을 하나 보내 봅니다.
+
+```bash
+python3 scripts/proverbs_alarm.py --dry-run
+python3 scripts/proverbs_alarm.py --date 2026-12-13
+```
+
+매일 자동으로 실행되게 등록합니다.
+
+```bash
+mkdir -p ~/Library/LaunchAgents
+python3 scripts/proverbs_alarm.py --print-launchd > ~/Library/LaunchAgents/com.selahplan.proverbs.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.selahplan.proverbs.plist
+```
+
+해제:
+
+```bash
+launchctl bootout gui/$(id -u)/com.selahplan.proverbs
+rm ~/Library/LaunchAgents/com.selahplan.proverbs.plist
+```
+
+- 앱에서 **알람 시각을 바꾸거나 프로젝트 폴더를 옮기면** 해제한 뒤 다시 등록하세요.
+- Mac이 잠자고 있었다면 깨어난 뒤에 알림이 옵니다. 전원이 꺼져 있었다면 그날 알림은 오지 않습니다.
+- 알림이 보이지 않으면 시스템 설정 → 알림에서 `스크립트 편집기`를 허용하세요.
+- 프로젝트가 데스크탑이나 문서 폴더에 있으면 macOS가 백그라운드 접근을 막을 수 있습니다. 기록은 `~/Library/Logs/selahplan-alarm.log`에 남습니다.
+
+Slack 등으로도 보내려면 등록 명령 앞에 `SELAHPLAN_WEBHOOK_URL=https://...`을 붙입니다. `{"text": "..."}` 형식으로 전송하며, 주소가 plist 파일에 저장되므로 파일을 공유하지 마세요.
+
+## 구조
+
+```text
+server.py                 HTTP 서버, REST API, SSE, 정적 파일
+app/db.py                 SQLite 스키마, 예시 데이터, 입력 검증, CRUD
+app/proverbs.py           날짜 → 잠언 장 계산 (KST)
+app/sse.py                실시간 이벤트 브로커
+static/app.js             화면과 편집
+static/alarm.js           시계, 알람, 스누즈, 차임벨
+static/sw.js              오프라인 캐시, 알림 클릭
+scripts/proverbs_alarm.py macOS·웹훅 알림
+data/proverbs_31.json     잠언 31일 본문
+```
+
+브라우저는 `/api/bootstrap`으로 전체 상태를 읽고 `/api/events`(SSE)로 변경을 받습니다. 연결이 끊기면 사이드바에 `재연결 중`이 표시되고, 다시 연결되면 전체 상태를 새로 읽습니다.
+
+자세한 내용: [제품 기획](docs/PRD.md) · [아키텍처와 API](docs/ARCHITECTURE.md) · [디자인 시스템](docs/DESIGN_SYSTEM.md)
+
+## 테스트
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+임시 DB와 임시 포트를 쓰므로 실제 데이터에 영향을 주지 않습니다.
