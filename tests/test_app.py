@@ -486,6 +486,22 @@ class VercelAndPostgresTest(unittest.TestCase):
                 self.assertEqual(res.status, 200)
                 self.assertEqual(json.loads(res.read().decode()), {"ok": True, "storage": "sqlite"})
 
+                conn.request("GET", "/api/index.py?__vercel_path=/healthz", headers={"Host": "selahplan.vercel.app"})
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(json.loads(res.read().decode()), {"ok": True, "storage": "sqlite"})
+
+                conn.request(
+                    "GET",
+                    "/api/index.py?__vercel_path=/api/items&category=upload",
+                    headers={"Host": "selahplan.vercel.app"},
+                )
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                items_payload = json.loads(res.read().decode())
+                self.assertTrue(items_payload["items"])
+                self.assertTrue(all(i["category"] == "upload" for i in items_payload["items"]))
+
                 conn.request("GET", "/api/bootstrap", headers={"Host": "selahplan.vercel.app"})
                 res = conn.getresponse()
                 self.assertEqual(res.status, 200)

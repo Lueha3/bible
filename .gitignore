@@ -4,3 +4,5 @@ __pycache__/
 
 # SQLite (WAL 보조 파일 포함)
 data/*.db*
+.vercel
+.env*

@@ -2,6 +2,7 @@
 import sys
 import threading
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -30,9 +31,38 @@ def _shared_db():
     return _DB_INSTANCE
 
 
+def restore_original_path(raw_path, headers=None):
+    """Vercel rewrite가 /api/index.py?__vercel_path=...로 바꾼 경로를 원래 요청 경로로 복원한다."""
+    parsed = urlsplit(raw_path)
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    target = None
+    kept = []
+    for key, value in pairs:
+        if key == "__vercel_path" and target is None:
+            target = value
+        else:
+            kept.append((key, value))
+    if target is None and parsed.path in ("/api/index", "/api/index.py") and headers:
+        for header in ("X-Vercel-Original-Path", "X-Invoke-Path", "X-Forwarded-Uri"):
+            candidate = headers.get(header)
+            if candidate:
+                target = urlsplit(candidate).path
+                break
+    if target is None:
+        return raw_path
+    if not target.startswith("/"):
+        target = "/" + target
+    query = urlencode(kept)
+    return "%s?%s" % (target, query) if query else target
+
+
 class handler(server.Handler):
     def _get_db(self):
         return _shared_db()
 
     def _get_broker(self):
         return _BROKER
+
+    def _dispatch(self):
+        self.path = restore_original_path(self.path, self.headers)
+        super()._dispatch()
