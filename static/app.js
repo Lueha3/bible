@@ -170,24 +170,6 @@ const projectList = id => `<datalist id="${id}">${projects().map(p => `<option v
 const checkedBy = (checkins, id) => checkins.some(c => c.member_id === id);
 const checkedToday = () => checkedBy(state.devotional.checkins, state.memberId);
 
-function landscape() {
-  const rays = Array.from({ length: 31 }, (_, n) => `<path d="M185 42v-${n % 3 === 0 ? 12 : 7}" transform="rotate(${n * 360 / 31} 185 78)"/>`).join('');
-  const ridge = 'M-10 171 Q28 146 65 153 Q107 161 138 138 Q183 103 203 111 Q237 122 284 92 Q316 70 337 82 L337 230 L-10 230Z';
-  const hill = 'M-10 199 Q64 193 105 163 Q150 134 193 151 Q235 170 280 144 Q313 125 337 132 L337 231 L-10 231Z';
-  const front = 'M-10 216 Q55 175 119 184 Q172 200 216 178 Q248 162 278 181 Q304 191 338 177 L338 232 L-10 232Z';
-  const contours = (count, step, curve) => Array.from({ length: count }, (_, n) => `<path d="${curve}" transform="translate(0 ${n * step})"/>`).join('');
-  const pine = ([x, y, s]) => `<use href="#pine" transform="translate(${x} ${y}) scale(${s})"/>`;
-  $('landscape').innerHTML = `<svg viewBox="0 0 330 225" preserveAspectRatio="xMaxYMax slice" fill="none"><defs>
- <clipPath id="ridge"><path d="${ridge}"/></clipPath><clipPath id="hill"><path d="${hill}"/></clipPath><clipPath id="front"><path d="${front}"/></clipPath>
- <g id="pine" stroke="#555F49" stroke-width="1.25" stroke-linecap="round"><path d="M0 0V-51m0 3-3 9 3-2 3 3m-3-6-6 12 6-3 5 4m-5-10-8 15 8-4 8 5m-8-11-12 16 12-5 11 6m-11-9-15 16 15-5 14 5"/></g></defs>
- <g stroke="#B39A67" stroke-width=".9">${rays}<circle cx="185" cy="78" r="30" fill="#EEE2BE"/><circle cx="185" cy="78" r="27" stroke-dasharray="1 3"/></g>
- <g stroke="#9B9D84" stroke-width="1.1"><path d="M12 150q25-13 43-11t43-9l22-14 14 4 16-9 17 2 16-10 12 4 19-6 22 7 17-10 28 1 27-15 22 6"/><path d="M63 140q28-4 62-19m15 0 16-6m33-5 16-6m30 10 22-9"/></g>
- <path d="${ridge}" fill="#E5E6D5" stroke="#929B83"/><g clip-path="url(#ridge)" stroke="#A8B099" stroke-width=".78">${contours(19, 4.4, 'M-18 165Q30 136 68 148Q104 160 143 132Q182 106 211 107Q252 113 287 86Q317 64 344 73')}</g>
- <path d="${hill}" fill="#D6DCC8" stroke="#829177"/><g clip-path="url(#hill)" stroke="#99A58C" stroke-width=".85">${contours(14, 4.6, 'M-14 198Q59 192 109 158Q149 134 188 145Q238 166 276 142Q315 117 342 127')}</g>
- <g>${[[215, 181, .6], [226, 181, .84], [244, 179, 1.1], [257, 177, .7], [280, 184, 1.55], [309, 188, 2.1], [329, 189, 1.6]].map(pine).join('')}</g>
- <path d="${front}" fill="#C4CEB8" stroke="#818D76"/><g clip-path="url(#front)" stroke="#87967D" stroke-width="1">${contours(13, 4, 'M-12 217Q57 170 120 181Q171 198 215 175Q251 157 280 178Q313 193 342 174')}</g></svg>`;
-}
-
 // ---------- 화면 ----------
 
 function filtered() {
@@ -230,8 +212,8 @@ function renderAlarmPill() {
   const { settings } = state;
   if (!settings) return;
   $('alarmPill').dataset.on = settings.alarm_enabled;
-  $('alarmLabel').textContent = `매일 ${settings.alarm_time} 잠언 알람 ${settings.alarm_enabled ? 'ON' : 'OFF'}`;
-  $('previewLabel').textContent = `${settings.alarm_time} 팝업 미리보기`;
+  $('alarmLabel').textContent = `매일 ${settings.alarm_time} 알람 ${settings.alarm_enabled ? 'ON' : 'OFF'}`;
+  $('previewLabel').textContent = `${settings.alarm_time} 미리보기`;
   renderClock();
 }
 
@@ -260,6 +242,7 @@ function render() {
   renderHero();
   renderAlarmPill();
   $('crumb').textContent = $('pageTitle').textContent = views[state.view][0];
+  document.querySelector('.page-emoji').innerHTML = icon(views[state.view][2]);
   $('overview').hidden = state.view !== 'board';
   $('tabs').innerHTML = Object.entries(views).map(([id, [, label, symbol]]) => `<button class="tab" data-view="${id}" ${state.view === id ? 'aria-current="page"' : ''}>${icon(symbol)}${label}</button>`).join('');
   const hard = state.items.filter(i => i.category === 'cutoff' && isOpen(i) && dayDiff(i.due_date, today()) >= 0 && dayDiff(i.due_date, today()) <= 3);
@@ -306,7 +289,7 @@ function boardView(list) {
   }
   return `${head}<div class="board">${Object.entries(statuses).map(([id, label]) => {
     const group = list.filter(i => i.status === id);
-    return `<section class="lane ${id}"><h3 class="lane-title"><i class="dot"></i>${label}<span class="count">${group.length}</span><button class="iconbtn" data-new-status="${id}" aria-label="${label} 일정 추가">${icon('plus')}</button></h3>${group.map(task).join('') || '<p class="empty">일정이 없습니다</p>'}</section>`;
+    return `<section class="lane ${id}"><h3 class="lane-title"><span class="status-pill"><i class="dot"></i>${label}</span><span class="count">${group.length}</span><button class="iconbtn" data-new-status="${id}" aria-label="${label} 일정 추가">${icon('plus')}</button></h3>${group.map(task).join('')}<button class="lane-add" data-new-status="${id}" data-slot="foot">${icon('plus')}새 일정</button></section>`;
   }).join('')}</div>`;
 }
 
@@ -977,7 +960,6 @@ desktop.addEventListener('change', moveMenu);
 $('icons').innerHTML = Object.entries(iconPaths).map(([name, path]) => `<symbol id="i-${name}" viewBox="0 0 24 24">${path}</symbol>`).join('');
 document.querySelectorAll('[data-i]').forEach(element => { element.outerHTML = icon(element.dataset.i); });
 moveMenu();
-landscape();
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});

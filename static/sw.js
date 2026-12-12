@@ -1,6 +1,6 @@
 'use strict';
 // 화면 파일은 네트워크 우선으로 받고, 서버가 꺼졌을 때만 캐시를 쓴다. API는 캐시하지 않는다.
-const CACHE = 'selahplan-v1';
+const CACHE = 'selahplan-v2';
 const SHELL = ['/', '/styles.css', '/app.js', '/alarm.js', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', event => {
