@@ -10,7 +10,7 @@ import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from app import proverbs
 from app.db import ConflictError, Database, NotFoundError, ValidationError, _date
@@ -222,6 +222,50 @@ def resolve_static(url_path):
     return None
 
 
+class _NoopBroker:
+    def publish(self, event, data):
+        return None
+
+
+_LAZY_DB_LOCK = threading.Lock()
+_LAZY_DB = None
+_NOOP_BROKER = _NoopBroker()
+
+
+def get_shared_db():
+    global _LAZY_DB
+    if _LAZY_DB is None:
+        with _LAZY_DB_LOCK:
+            if _LAZY_DB is None:
+                _LAZY_DB = Database()
+    return _LAZY_DB
+
+
+def restore_original_path(raw_path, headers=None):
+    """Vercel rewrite(/api/index.py?__vercel_path=...) 경로를 원래 요청 경로로 복원한다."""
+    parsed = urlsplit(raw_path)
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    target = None
+    kept = []
+    for key, value in pairs:
+        if key == "__vercel_path" and target is None:
+            target = value
+        else:
+            kept.append((key, value))
+    if target is None and parsed.path in ("/api/index", "/api/index.py") and headers:
+        for header in ("X-Vercel-Original-Path", "X-Invoke-Path", "X-Forwarded-Uri"):
+            candidate = headers.get(header)
+            if candidate:
+                target = urlsplit(candidate).path
+                break
+    if target is None:
+        return raw_path
+    if not target.startswith("/"):
+        target = "/" + target
+    query = urlencode(kept)
+    return "%s?%s" % (target, query) if query else target
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "SelahPlan"
@@ -239,13 +283,14 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
     def _get_db(self):
-        return self.server.db
+        return getattr(self.server, "db", None) or get_shared_db()
 
     def _get_broker(self):
-        return self.server.broker
+        return getattr(self.server, "broker", None) or _NOOP_BROKER
 
     def _dispatch(self):
         try:
+            self.path = restore_original_path(self.path, self.headers)
             url = urlsplit(self.path)
             raw = self._read_body()
             if url.path == "/healthz" and self.command in ("GET", "HEAD"):

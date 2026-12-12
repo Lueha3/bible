@@ -471,7 +471,7 @@ class VercelAndPostgresTest(unittest.TestCase):
             db_path = str(Path(tmp) / "vercel.db")
             test_db = Database(db_path)
             with mock.patch.dict(os.environ, {"VERCEL": "1"}, clear=False), \
-                 mock.patch.object(vercel_api, "_DB_INSTANCE", test_db):
+                 mock.patch.object(server, "_LAZY_DB", test_db):
                 srv = HTTPServer(("127.0.0.1", 0), vercel_api.handler)
                 self.addCleanup(srv.server_close)
                 thread = threading.Thread(target=srv.serve_forever, daemon=True)
