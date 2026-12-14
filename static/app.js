@@ -34,6 +34,9 @@ const iconPaths = {
   proposal: '<path d="M5 3h9l5 5v13H5zM14 3v5h5M8 12h8m-8 4h6"/>',
   chat: '<path d="M4 4h16v13H9l-5 4z"/>',
   left: '<path d="m15 5-7 7 7 7"/>', right: '<path d="m9 5 7 7-7 7"/>',
+  up: '<path d="m5 15 7-7 7 7"/>', down: '<path d="m5 9 7 7 7-7"/>',
+  sliders: '<path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-6 13-6 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.5c2 .8 3 2.6 3 5.5"/>',
 };
 const icon = name => `<svg class="ico" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
 
@@ -62,7 +65,11 @@ const state = {
   rev: null, // 마지막으로 전체를 받은 서버 동기화 리비전
   dataDay: null, // 그 데이터의 KST 날짜
   laneLimit: {}, listLimit: 0, // 보드 레인·목록에 그릴 개수(더보기)
+  calWeek: false, // 모바일 달력을 1주 스트립으로 접은 상태
 };
+// 600px 이하에서만 모바일 전용 마크업을 그린다(그 이상은 기존 데스크톱 화면 그대로).
+const mobileQuery = window.matchMedia('(max-width: 600px)');
+const isMobile = () => mobileQuery.matches;
 const PAGE = 50;
 const deletedIds = new Set();
 const commentCache = new Map();
@@ -372,6 +379,11 @@ const projects = () => [...new Set(state.items.map(i => i.project))].sort((a, b)
 const projectList = id => `<datalist id="${id}">${projects().map(p => `<option value="${esc(p)}"></option>`).join('')}</datalist>`;
 const checkedBy = (checkins, id) => checkins.some(c => c.member_id === id);
 const checkedToday = () => checkedBy(state.devotional.checkins, state.memberId);
+const addDays = (key, n) => new Date(utc(key).getTime() + n * 86400000).toISOString().slice(0, 10);
+const dayLabel = key => { const d = utc(key); return `${d.getUTCMonth() + 1}월 ${d.getUTCDate()}일 ${WEEKDAYS[d.getUTCDay()]}요일`; };
+/** 요소의 data-* 속성으로 다시 그린 뒤 같은 요소를 찾을 선택자를 만든다. */
+const dataMarker = element => [...element.attributes].filter(a => a.name.startsWith('data-'))
+  .map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join('');
 
 // ---------- 화면 ----------
 
@@ -494,13 +506,174 @@ function filterControls() {
 
 function renderView() {
   const list = filtered();
-  const html = { board: boardView, calendar: calendarView, cutoffs: cutoffView, readings: readingsView }[state.view](list);
-  $('view').innerHTML = html;
+  let html = { board: boardView, calendar: calendarView, cutoffs: cutoffView, readings: readingsView }[state.view](list);
+  const mobile = isMobile();
+  const strip = mobile && state.view !== 'readings';
+  const scroll = strip ? $('view').querySelector('.m-people')?.scrollLeft || 0 : 0;
+  if (mobile && ['board', 'cutoffs'].includes(state.view)) html = `<div class="m-content">${html}</div>`;
+  $('view').innerHTML = (strip ? peopleStrip() : '') + html;
+  if (scroll) $('view').querySelector('.m-people').scrollLeft = scroll;
   if (state.view === 'calendar') {
     for (const item of list) {
       if (item.due_date === state.selectedDate && item.comment_count && !commentCache.has(item.id)) loadComments(item.id);
     }
   }
+  renderMobileChrome();
+}
+
+// ---------- 모바일 전용 화면 (≤600px) ----------
+
+/** 모바일 상단바·잠언 슬림 바·하단 탭·열린 바텀시트를 현재 상태로 맞춘다. 데스크톱에서는 CSS로 숨겨진다. */
+function renderMobileChrome() {
+  if (!isMobile() || !state.ready || !state.devotional) return;
+  const d = state.devotional;
+  const done = checkedToday();
+  $('mobileRitual').hidden = done || !['calendar', 'board'].includes(state.view);
+  $('ritualRef').textContent = d.status === 'upcoming' ? '시작 예정' : `잠언 ${d.reading.chapter}장`;
+  $('ritualText').textContent = d.status === 'upcoming' ? d.message : `${d.reading.theme} · ${d.reading.verse}`;
+  $('mobileRitual').querySelector('.m-ritual-open').setAttribute('aria-label', `오늘의 잠언 ${d.reading.reference} 크게 보기`);
+  $('readingNotice').hidden = done;
+  $('readingNotice').setAttribute('aria-label', done ? '' : '오늘 잠언 체크인 전');
+  for (const tab of $('mobileTabbar').querySelectorAll('[data-view]')) {
+    if (tab.dataset.view === state.view) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
+  }
+  $('mobileMe').innerHTML = avatar(me());
+  $('mobileMe').setAttribute('aria-label', `현재 팀원 ${me()?.name ?? '없음'} · 팀원 전환`);
+  const active = Boolean(state.category || state.project);
+  $('mobileFilter').classList.toggle('active', active);
+  $('mobileFilter').setAttribute('aria-label', active ? '일정 필터 · 적용 중' : '일정 필터');
+  $('mobileFilter').hidden = state.view === 'readings';
+  if ($('mobileSheet').open) renderSheet();
+}
+
+function peopleStrip() {
+  const chip = (value, label, face) => `<button class="m-person" data-assignee="${esc(value)}" aria-pressed="${state.assignee === value}">${face}<span>${esc(label)}</span></button>`;
+  const unassigned = state.assignee === 'none' || state.items.some(i => i.assignee_id == null) ? chip('none', '미지정', avatar(null)) : '';
+  return `<div class="m-people" role="group" aria-label="담당자 필터">${chip('', '전체', icon('users'))}${state.members.map(m => chip(String(m.id), m.name, avatar(m))).join('')}${unassigned}</div>`;
+}
+
+function mobileCalendarView(list) {
+  const byDate = new Map();
+  for (const item of list.sort(dueOrder)) {
+    if (!byDate.has(item.due_date)) byDate.set(item.due_date, []);
+    byDate.get(item.due_date).push(item);
+  }
+  const now = today();
+  const selected = state.selectedDate;
+  const week = state.calWeek;
+  let start;
+  let length;
+  if (week) {
+    start = addDays(selected, -utc(selected).getUTCDay());
+    length = 7;
+  } else {
+    const first = new Date(Date.UTC(state.year, state.month, 1));
+    const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
+    start = addDays(first.toISOString().slice(0, 10), -first.getUTCDay());
+    length = Math.ceil((first.getUTCDay() + last) / 7) * 7;
+  }
+  const cells = Array.from({ length }, (_, n) => {
+    const key = addDays(start, n);
+    const date = utc(key);
+    const items = byDate.get(key) || [];
+    const done = items.filter(i => !isOpen(i)).length;
+    const shown = items.length > 3 ? items.slice(0, 2) : items;
+    const marks = shown.map(i => (isOpen(i) ? `<i class="dot ${i.category}"></i>` : `<span class="m-tick ${i.category}">${icon('check')}</span>`)).join('')
+      + (items.length > 3 ? `<span class="m-more">+${items.length - 2}</span>` : '');
+    const dow = date.getUTCDay();
+    const classes = ['m-day', date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
+    return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}, 일정 ${items.length}건, 완료 ${done}건"><span class="m-num">${date.getUTCDate()}</span><span class="m-marks" aria-hidden="true">${marks}</span></button>`;
+  }).join('');
+  const step = week ? 'week' : 'month';
+  const nav = n => `<button class="iconbtn m-nav" data-${step}="${n}" aria-label="${n < 0 ? '이전' : '다음'} ${week ? '주' : '달'}">${icon(n < 0 ? 'left' : 'right')}</button>`;
+  return `<div class="m-cal"><div class="m-month"><h1 id="viewTitle">${state.year}년 ${state.month + 1}월</h1><button class="m-pill" data-action="today"><span>오늘</span></button>${nav(-1)}${nav(1)}</div>
+ <div class="m-grid">${Array.from(WEEKDAYS, (x, n) => `<span class="m-dow ${n === 0 ? 'sun' : n === 6 ? 'sat' : ''}" aria-hidden="true">${x}</span>`).join('')}${cells}</div>
+ <button class="m-fold" data-action="fold" aria-expanded="${!week}" aria-label="${week ? '월간 달력 펼치기' : '주간 달력으로 접기'}">${icon(week ? 'down' : 'up')}</button>
+ <section class="m-agenda" aria-labelledby="feedDate">${mobileAgenda(byDate.get(selected) || [])}</section></div>`;
+}
+
+function mobileAgenda(items) {
+  const key = state.selectedDate;
+  const done = items.filter(i => !isOpen(i)).length;
+  const active = state.category || state.query || state.project || state.assignee;
+  const clear = active ? `<div class="m-chips"><button class="m-clear" data-action="reset"><span>${state.category ? `${esc(categories[state.category])} · ` : ''}필터 해제 ×</span></button></div>` : '';
+  const groups = [...new Set(items.map(i => i.category))].map(category => `<section class="m-group ${category}" aria-label="${categories[category]}"><h3 class="m-cat"><i class="dot"></i>${categories[category]}</h3>${items.filter(i => i.category === category).map(mobileRow).join('')}</section>`).join('');
+  const hasItems = state.items.some(i => i.due_date === key);
+  return `<div class="m-agenda-head" aria-live="polite"><div class="flex"><h2 id="feedDate" tabindex="-1">${dayLabel(key)}</h2>${key === today() ? '<span class="m-tag">오늘</span>' : ''}</div>
+ <div class="m-progress"><i class="m-ring" style="--p:${Math.round(done / (items.length || 1) * 100)}%"></i>완료 ${done}/${items.length}</div></div>${clear}
+ ${groups || `<div class="empty m-empty"><p>${hasItems ? '필터에 맞는 일정이 없습니다.' : '이 날의 일정이 없습니다.'}</p><button class="m-link" data-new-date="${key}">+ 이 날 일정 추가</button></div>`}`;
+}
+
+function mobileRow(i) {
+  const done = i.status === 'done';
+  const entry = commentCache.get(i.id);
+  const reply = i.comment_count || entry?.failed;
+  return `<div class="m-row ${i.category} ${i.status}"><button class="m-check" data-toggle="${i.id}" aria-pressed="${done}" aria-label="${esc(i.title)} 완료"><span>${icon('check')}</span></button>
+ <button class="m-open" data-item="${i.id}" data-slot="feed"><span class="m-line"><strong class="clip">${esc(i.title)}</strong><span class="m-time">${esc(i.due_time)}</span>${avatar(member(i.assignee_id))}</span>
+ <span class="m-reply" ${reply ? '' : 'hidden'}><span class="feed-count">${icon('chat')}<span>${i.comment_count || 0}</span></span><span class="feed-preview">${commentPreview(entry)}</span></span></button>
+ <button class="m-link feed-retry" data-retry-comments="${i.id}" ${entry?.failed ? '' : 'hidden'}>댓글 다시 불러오기</button></div>`;
+}
+
+function mobileReadingsView() {
+  const { calendar, devotional: d, settings } = state;
+  const r = d.reading;
+  const done = checkedToday();
+  const mine = calendar.days.filter(day => checkedBy(day.checkins, state.memberId)).length;
+  const chapter = day => {
+    const checked = checkedBy(day.checkins, state.memberId);
+    const label = `잠언 ${day.day_number}장 · ${day.theme} · ${checked ? '확인 완료' : { today: '오늘', past: '지난 말씀', upcoming: '예정' }[day.state]}`;
+    return `<button class="${checked ? 'checked' : ''} ${day.state}" data-day="${day.day_number}" aria-label="${esc(label)}" ${day.state === 'today' ? 'aria-current="date"' : ''}>${day.day_number}</button>`;
+  };
+  return `<section class="m-content m-readings"><div class="m-head"><h1 id="viewTitle">잠언 31일</h1><button class="m-alarm" data-action="settings" aria-haspopup="dialog" data-on="${settings.alarm_enabled}">${icon('bell')}${esc(settings.alarm_time)} 알람 설정</button></div>
+ <p class="m-sub">${dots(calendar.start_date)} – ${dots(calendar.end_date)}${calendar.cycle > 1 ? ` · ${calendar.cycle}회차` : ''} · 매일 아침 ${esc(settings.alarm_time)}</p>
+ <div class="m-reading"><div class="m-reading-meta"><b>${d.status === 'active' ? '오늘 · ' : ''}${dayLabel(d.status === 'upcoming' ? d.start_date : d.date)}</b><small>${esc(d.message)}</small></div>
+ <h2>${esc(r.theme)}</h2><p class="m-verse">${esc(r.verse)}</p><small>${esc(r.reference)}</small><aside>${esc(r.team_prompt)}</aside>
+ <div class="m-team"><b>팀 체크인 ${d.checkins.length}/${state.members.length}</b><span class="stack">${d.checkins.slice(0, 6).map(avatar).join('')}</span></div>
+ <button class="m-primary" data-action="m-amen" ${done ? 'disabled' : ''}>${icon('check')}${done ? '아멘 · 체크인 완료' : '아멘'}</button>
+ <button class="m-ghost" data-action="preview" aria-haspopup="dialog">말씀 크게 보기 · 한 줄 묵상</button></div>
+ <h3>장별로 읽기<small>${esc(me()?.name ?? '')}님 ${mine}일 확인</small></h3><div class="m-chapters">${calendar.days.map(chapter).join('')}</div></section>`;
+}
+
+// ---------- 모바일 바텀시트 (필터 · 팀원 전환) ----------
+
+let sheetKind = 'filters';
+
+function openSheet(kind) {
+  sheetKind = kind;
+  renderSheet();
+  show($('mobileSheet'));
+  const sheet = $('mobileSheet');
+  const first = kind === 'profile'
+    ? sheet.querySelector('[data-switch-member][aria-pressed="true"]') || sheet.querySelector('[data-switch-member]')
+    : sheet.querySelector('[data-category]');
+  first?.focus({ preventScroll: true });
+}
+
+function renderSheet() {
+  const sheet = $('mobileSheet');
+  const focused = sheet.contains(document.activeElement) && document.activeElement !== sheet ? document.activeElement : null;
+  const marker = focused && dataMarker(focused);
+  const scroll = sheet.scrollTop;
+  let title;
+  let body;
+  if (sheetKind === 'profile') {
+    title = '팀원 전환';
+    const { settings } = state;
+    body = `<p class="m-note">댓글과 잠언 체크인에 사용할 팀원을 선택하세요.</p>
+ ${state.members.map(m => `<button class="m-choice" data-switch-member="${m.id}" aria-pressed="${m.id === state.memberId}">${avatar(m)}<span><b>${esc(m.name)}</b><small>${esc(m.role)}</small></span>${m.id === state.memberId ? icon('check') : ''}</button>`).join('')}
+ <button class="m-choice" data-action="m-add-member"><i class="m-ico">${icon('plus')}</i><span><b>+ 새 팀원 추가</b></span></button>
+ <button class="m-choice" data-action="m-settings" aria-haspopup="dialog"><i class="m-ico">${icon('bell')}</i><span><b>${esc(settings.alarm_time)} 알람 설정</b><small>매일 아침 잠언 알람 · ${settings.alarm_enabled ? '켜짐' : '꺼짐'}</small></span></button>`;
+  } else {
+    title = '일정 필터';
+    body = `<h3>카테고리</h3><div class="m-chipset">${Object.entries(categories).map(([id, label]) => `<button class="m-chip ${id}" data-category="${id}" aria-pressed="${state.category === id}"><i class="dot"></i>${label}</button>`).join('')}</div>
+ <h3>프로젝트</h3><select class="input" data-filter="project" aria-label="프로젝트 필터">${options([['', '모든 프로젝트'], ...projects().map(p => [p, p])], state.project)}</select>
+ <div class="m-sheet-foot"><button class="btn" data-action="reset">초기화</button><button class="btn primary" data-close>적용</button></div>
+ <p class="m-online" id="sheetOnline" data-state="${esc($('online').dataset.state)}" role="status"><i class="dot"></i><span>${esc($('onlineText').textContent)}</span></p>`;
+  }
+  sheet.innerHTML = `${closeButton()}<h2 id="mobileSheetTitle">${title}</h2>${body}`;
+  if (sheet.open) hostNotices();
+  sheet.scrollTop = scroll;
+  if (marker) sheet.querySelector(marker)?.focus({ preventScroll: true });
 }
 
 function categoryLegend(extra = '') {
@@ -541,6 +714,7 @@ function cutoffPill(slot) {
 }
 
 function calendarView(list) {
+  if (isMobile()) return mobileCalendarView(list);
   const first = new Date(Date.UTC(state.year, state.month, 1)).getUTCDay();
   const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
   const byDate = new Map();
@@ -602,6 +776,7 @@ function cutoffView(list) {
 }
 
 function readingsView() {
+  if (isMobile()) return mobileReadingsView();
   const { calendar, devotional } = state;
   const mine = calendar.days.filter(d => checkedBy(d.checkins, state.memberId)).length;
   const passed = calendar.days.filter(d => d.state !== 'upcoming').length;
@@ -644,7 +819,7 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
     if (drawerOrigin) {
       const { id, slot } = drawerOrigin;
       const selector = slot ? `[data-item="${id}"][data-slot="${CSS.escape(slot)}"]` : `[data-item="${id}"]`;
-      (document.querySelector(selector) || $('view').querySelector('.daynum[aria-pressed="true"]'))?.focus({ preventScroll: true });
+      (document.querySelector(selector) || $('view').querySelector('[data-select-date][aria-pressed="true"]'))?.focus({ preventScroll: true });
       drawerOrigin = null;
     }
   }
@@ -955,12 +1130,14 @@ function updateFeedPreview(id) {
   if (!row) return;
   const entry = commentCache.get(id);
   const preview = row.querySelector('.feed-preview');
-  preview.hidden = !item.comment_count && !entry?.failed;
+  const reply = row.querySelector('.m-reply'); // 모바일 행은 댓글 줄 전체를 숨긴다
+  (reply || preview).hidden = !item.comment_count && !entry?.failed;
   preview.innerHTML = commentPreview(entry);
   row.querySelector('.feed-count span').textContent = item.comment_count || 0;
   const retry = $('view').querySelector(`[data-retry-comments="${id}"]`);
   if (retry) retry.hidden = !entry?.failed;
-  $('feedCommentTotal').textContent = filtered().reduce((sum, i) =>
+  const total = $('feedCommentTotal');
+  if (total) total.textContent = filtered().reduce((sum, i) =>
     sum + (i.due_date === state.selectedDate ? i.comment_count || 0 : 0), 0);
 }
 
@@ -1124,7 +1301,8 @@ function handleUnauthorized() {
   });
   for (const dialog of document.querySelectorAll('dialog[open]')) if (dialog.id !== 'access') dialog.close();
   $('overview').hidden = true;
-  for (const id of ['memberAvatar', 'member', 'sideViews', 'categories', 'strip', 'tabs']) $(id).innerHTML = '';
+  $('mobileRitual').hidden = true;
+  for (const id of ['memberAvatar', 'member', 'sideViews', 'categories', 'strip', 'tabs', 'mobileMe']) $(id).innerHTML = '';
   $('memberName').textContent = '';
   banners.innerHTML = '';
   $('view').innerHTML = '<p class="loading" role="status">팀 입장 코드를 입력하면 일정을 불러옵니다.</p>';
@@ -1171,6 +1349,11 @@ function setOnline(online) {
   $('online').title = online ? '실시간 연결됨' : '재연결 중';
   $('online').dataset.state = online ? 'online' : 'offline';
   $('onlineText').textContent = online ? '실시간 연결됨' : '재연결 중';
+  const mirror = $('sheetOnline'); // 모바일 필터 시트의 연결 상태
+  if (mirror) {
+    mirror.dataset.state = $('online').dataset.state;
+    mirror.lastElementChild.textContent = $('onlineText').textContent;
+  }
 }
 
 let source;
@@ -1354,8 +1537,29 @@ const actions = {
   'verse-test': () => { $('settings').close(); engine.ringVerse('test'); },
   permission: async () => { await requestNotifications(); openSettings(); },
   today: () => { goToday(); renderView(); $('view').querySelector('[data-action=today]')?.focus(); },
-  reset: () => { resetFilters(); render(); },
+  reset: button => {
+    resetFilters();
+    render();
+    // 모바일 '필터 해제 ×'는 사라지므로, 스크롤을 움직이지 않고 같은 자리의 날짜 제목으로 포커스를 넘긴다.
+    if (isMobile() && button?.closest('#view')) $('feedDate')?.focus({ preventScroll: true });
+  },
   delete: deleteItem,
+  fold: () => {
+    state.calWeek = !state.calWeek;
+    renderView();
+    $('view').querySelector('[data-action=fold]')?.focus({ preventScroll: true });
+  },
+  'm-amen': async button => {
+    if (!state.devotional || button.disabled) return;
+    button.disabled = true;
+    await checkin(state.devotional.date);
+    if (button.isConnected) button.disabled = false;
+    renderMobileChrome();
+  },
+  'm-filters': () => openSheet('filters'),
+  'm-profile': () => openSheet('profile'),
+  'm-add-member': () => { $('mobileSheet').close(); openMemberForm(); },
+  'm-settings': () => { $('mobileSheet').close(); openSettings(); },
 };
 
 document.addEventListener('click', event => {
@@ -1370,13 +1574,32 @@ document.addEventListener('click', event => {
   const d = button.dataset;
   if ('close' in d) { button.closest('dialog').close(); return; }
   if (!state.ready && d.action !== 'menu') return;
-  if (d.view) { go(d.view); $('tabs').querySelector(`[data-view=${d.view}]`)?.focus({ preventScroll: true }); }
+  if (d.view) {
+    go(d.view);
+    if (!isMobile()) $('tabs').querySelector(`[data-view=${d.view}]`)?.focus({ preventScroll: true });
+    else if (button.closest('#mobileTabbar')) window.scrollTo(0, 0);
+  } else if ('assignee' in d) {
+    // 모바일 팀원 스위처: 1탭으로 담당자 필터 전환(다시 누르면 전체)
+    state.assignee = state.assignee === d.assignee ? '' : d.assignee;
+    renderView();
+    $('view').querySelector(`[data-assignee="${CSS.escape(state.assignee)}"]`)?.focus({ preventScroll: true });
+  } else if (d.switchMember) {
+    state.memberId = Number(d.switchMember);
+    store.set('selahplan_member_id', d.switchMember);
+    $('mobileSheet').close();
+    render();
+    notify(`${me()?.name ?? ''}님으로 전환했어요.`);
+  } else if (d.week) {
+    selectDate(addDays(state.selectedDate, 7 * Number(d.week)));
+    renderView();
+    $('view').querySelector(`[data-week="${d.week}"]`)?.focus({ preventScroll: true });
+  }
   else if (d.category) { state.category = state.category === d.category ? '' : d.category; go(state.view === 'readings' ? 'calendar' : state.view); }
   else if (d.selectDate) {
     selectDate(d.selectDate);
     renderView();
     if (d.slot === 'more' && window.matchMedia('(width < 960px)').matches) $('view').querySelector('.day-feed').focus();
-    else $('view').querySelector('.daynum[aria-pressed="true"]')?.focus({ preventScroll: true });
+    else $('view').querySelector('[data-select-date][aria-pressed="true"]')?.focus({ preventScroll: true });
   } else if (d.item) {
     const id = Number(d.item);
     const item = findItem(id);
@@ -1549,6 +1772,12 @@ for (const name of ['pointerdown', 'keydown']) document.addEventListener(name, u
 window.addEventListener('focus', () => { if (!$('alarm').open) stopFlash(); });
 
 // ---------- 시작 ----------
+
+const onViewport = () => {
+  if (!isMobile() && $('mobileSheet').open) $('mobileSheet').close();
+  if (state.ready) renderSafely();
+};
+if (mobileQuery.addEventListener) mobileQuery.addEventListener('change', onViewport); else mobileQuery.addListener?.(onViewport);
 
 $('icons').innerHTML = Object.entries(iconPaths).map(([name, path]) => `<symbol id="i-${name}" viewBox="0 0 24 24">${path}</symbol>`).join('');
 document.querySelectorAll('[data-i]').forEach(element => { element.outerHTML = icon(element.dataset.i); });
