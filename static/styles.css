@@ -1,4 +1,4 @@
-/* SelahPlan — Notion App 벤치마킹 디자인 시스템 (Gemini 4 Neon) */
+/* JenfloxPlan — Notion App 벤치마킹 디자인 시스템 (Gemini 4 Neon) */
 :root {
   color-scheme: light;
   --canvas: #FFFFFF;
@@ -201,20 +201,22 @@ svg.ico {
   border-radius: var(--radius);
 }
 .brandmark {
-  width: 24px;
-  height: 24px;
-  border-radius: 5px;
-  background: var(--ink);
-  color: #FFFFFF;
+  width: 36px;
+  height: 36px;
+  border: 1px solid #E5E5E3;
+  border-radius: 9px;
+  background: #FFFFFF;
   display: grid;
   place-items: center;
   flex: none;
 }
-.brandmark svg { width: 15px; height: 15px; }
+.brandmark svg { width: 24px; height: 24px; }
+.crumb .brandmark { width: 22px; height: 22px; border-radius: 6px; }
+.crumb .brandmark svg { width: 15px; height: 15px; }
 .brand-meta { min-width: 0; }
 .brand strong {
   display: block;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1.2;

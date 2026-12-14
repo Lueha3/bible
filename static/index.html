@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SelahPlan · 팀 워크스페이스</title>
+<title>JenfloxPlan · 팀 워크스페이스</title>
 <meta name="description" content="팀 공유 일정·커트라인 플래너와 매일 07:00 잠언 알람">
 <meta name="theme-color" content="#37352F">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -15,14 +15,9 @@
 <div class="shell" id="shell">
 <aside class="sidebar" id="sidebar" aria-label="워크스페이스 메뉴">
   <div class="brand">
-    <span class="brandmark" aria-hidden="true">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round">
-        <path d="M4 6.5c2.6-.8 5.4-.2 8 1.5 2.6-1.7 5.4-2.3 8-1.5v11.5c-2.6-.8-5.4-.2-8 1.5-2.6-1.7-5.4-2.3-8-1.5z"/>
-        <path d="M12 8v11.5"/>
-      </svg>
-    </span>
+    <span class="brandmark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 4.5Q7 3 12 6Q17 3 22 4.5V19Q17 17.5 12 20.5Q7 17.5 2 19ZM12 6V20.5" fill="none" stroke="#111111" stroke-width="1.8" stroke-linejoin="round"/></svg></span>
     <div class="brand-meta">
-      <strong>SelahPlan</strong>
+      <strong>JenfloxPlan</strong>
       <span class="online" id="online" data-state="offline" role="status"><i class="dot"></i><span id="onlineText">연결 중</span></span>
     </div>
   </div>
@@ -39,7 +34,7 @@
 <div class="work">
   <header class="topbar">
     <button class="menu iconbtn" data-action="menu" aria-label="메뉴 열기"><i data-i="menu"></i></button>
-    <div class="crumb"><span class="workspace">SelahPlan</span><span class="sep">/</span><strong id="crumb"></strong></div>
+    <div class="crumb"><span class="brandmark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 4.5Q7 3 12 6Q17 3 22 4.5V19Q17 17.5 12 20.5Q7 17.5 2 19ZM12 6V20.5" fill="none" stroke="#111111" stroke-width="1.8" stroke-linejoin="round"/></svg></span><span class="workspace">JenfloxPlan</span><span class="sep">/</span><strong id="crumb"></strong></div>
     <label class="field-search"><i data-i="search"></i><input id="search" type="search" placeholder="검색" aria-label="일정 검색"><kbd>/</kbd></label>
     <button class="alarmstate flex" id="alarmPill" data-action="settings" aria-haspopup="dialog" title="알람 설정"><i class="dot"></i><span id="alarmLabel">매일 07:00 잠언 알람</span><b id="alarmCountdown"></b></button>
     <button class="btn ghost preview" data-action="preview"><i data-i="sunrise"></i><span id="previewLabel">07:00 미리보기</span></button>

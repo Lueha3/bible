@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SelahPlan · Notion 스타일 디자인 목업</title>
+<title>JenfloxPlan · Notion 스타일 디자인 목업</title>
 <style>
 :root {
   color-scheme: light;
@@ -63,9 +63,20 @@ svg.ico { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColo
 .shell { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: 760px; }
 .sidebar { background: var(--sidebar); border-right: 1px solid var(--line); padding: 12px 10px 14px; display: flex; flex-direction: column; gap: 14px; }
 .brand { display: flex; align-items: center; gap: 9px; padding: 6px 8px; }
-.brandmark { width: 24px; height: 24px; border-radius: 5px; background: var(--ink); color: #fff; display: grid; place-items: center; }
-.brandmark svg { width: 14px; height: 14px; }
-.brand strong { display: block; font-size: 14px; font-weight: 600; letter-spacing: -0.015em; line-height: 1.2; }
+.brandmark {
+  width: 36px;
+  height: 36px;
+  border: 1px solid #E5E5E3;
+  border-radius: 9px;
+  background: #FFFFFF;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.brandmark svg { width: 24px; height: 24px; }
+.crumb .brandmark { width: 22px; height: 22px; border-radius: 6px; }
+.crumb .brandmark svg { width: 15px; height: 15px; }
+.brand strong { display: block; font-size: 15px; font-weight: 600; letter-spacing: -0.015em; line-height: 1.2; }
 .online { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); margin-top: 2px; }
 .online .dot { width: 6px; height: 6px; background: var(--green); }
 .memberbox { display: flex; align-items: center; gap: 8px; background: rgba(55,53,47,0.035); border-radius: 6px; padding: 6px 8px; }
@@ -155,8 +166,8 @@ main { max-width: 1240px; margin: 0 auto; padding: 24px clamp(18px, 3vw, 44px) 4
 <div class="shell">
   <aside class="sidebar">
     <div class="brand">
-      <span class="brandmark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 6.5c2.6-.8 5.4-.2 8 1.5 2.6-1.7 5.4-2.3 8-1.5v11.5c-2.6-.8-5.4-.2-8 1.5-2.6-1.7-5.4-2.3-8-1.5z"/><path d="M12 8v11.5"/></svg></span>
-      <div><strong>SelahPlan</strong><span class="online"><i class="dot"></i>실시간 동기화</span></div>
+      <span class="brandmark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 4.5Q7 3 12 6Q17 3 22 4.5V19Q17 17.5 12 20.5Q7 17.5 2 19ZM12 6V20.5" fill="none" stroke="#111111" stroke-width="1.8" stroke-linejoin="round"/></svg></span>
+      <div><strong>JenfloxPlan</strong><span class="online"><i class="dot"></i>실시간 동기화</span></div>
     </div>
     <div class="memberbox">
       <span class="avatar" style="--av-bg:#DBEDDB;--av-ink:#1C3829">리</span>
@@ -181,7 +192,7 @@ main { max-width: 1240px; margin: 0 auto; padding: 24px clamp(18px, 3vw, 44px) 4
   </aside>
   <div class="work">
     <header class="topbar">
-      <div class="crumb"><span>SelahPlan</span><span>/</span><strong>대시보드 · 보드</strong></div>
+      <div class="crumb"><span class="brandmark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 4.5Q7 3 12 6Q17 3 22 4.5V19Q17 17.5 12 20.5Q7 17.5 2 19ZM12 6V20.5" fill="none" stroke="#111111" stroke-width="1.8" stroke-linejoin="round"/></svg></span><span>JenfloxPlan</span><span>/</span><strong>대시보드 · 보드</strong></div>
       <div class="search"><span>검색</span><kbd>/</kbd></div>
       <button class="pill"><i class="dot"></i>매일 07:00 알람 ON</button>
       <button class="btn ghost">07:00 미리보기</button>

@@ -1,7 +1,13 @@
-# SelahPlan 디자인 시스템 (Notion 앱 벤치마킹 v2)
+# JenfloxPlan 디자인 시스템 (Notion 앱 벤치마킹 v2)
 
 - **리디자인**: Gemini 4 Neon (High)
 - **기준 목업**: [mockup.html](mockup.html) · **실구현**: [index.html](../static/index.html) · [styles.css](../static/styles.css)
+
+### JenfloxPlan 로고
+
+![JenfloxPlan 펼친 책](../static/icon.svg)
+
+흰색(`#FFFFFF`) 바탕에 검은 선(`#111111`)으로 펼친 책과 중앙 책등을 그립니다. 앱 아이콘은 64×64 라운드 사각형에 책을 크게 배치합니다. 사이드바는 36px 박스에 24px 책과 15px 굵기 600 워드마크를 사용합니다. 상단 경로에서는 이름 앞에 22px 박스와 15px 책을 둡니다. 두 박스 모두 `1px solid #E5E5E3` 테두리를 사용합니다.
 
 ## 1. 핵심 방향 (Notion App Benchmark)
 

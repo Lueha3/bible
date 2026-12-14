@@ -1,6 +1,6 @@
 {
-  "name": "SelahPlan · 팀 일정과 아침 잠언",
-  "short_name": "SelahPlan",
+  "name": "JenfloxPlan · 팀 일정과 아침 잠언",
+  "short_name": "JenfloxPlan",
   "description": "팀 공유 일정·커트라인 플래너와 매일 07:00 잠언 알람",
   "lang": "ko",
   "start_url": "/",

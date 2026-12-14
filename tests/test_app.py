@@ -1,4 +1,4 @@
-"""SelahPlan 통합 테스트: python3 -m unittest discover -s tests -v"""
+"""JenfloxPlan 통합 테스트: python3 -m unittest discover -s tests -v"""
 import http.client
 import json
 import os
@@ -512,7 +512,7 @@ class VercelAndPostgresTest(unittest.TestCase):
                 conn.request("GET", "/", headers={"Host": "selahplan.vercel.app"})
                 res = conn.getresponse()
                 self.assertEqual(res.status, 200)
-                self.assertIn(b"SelahPlan", res.read())
+                self.assertIn(b"JenfloxPlan", res.read())
 
                 body = json.dumps({"name": "클라우드"}).encode()
                 conn.request("POST", "/api/members", body=body, headers={
