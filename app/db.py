@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -73,8 +74,13 @@ CREATE TABLE IF NOT EXISTS devotional_checkins (
     checked_at TEXT NOT NULL,
     UNIQUE(target_date, member_id)
 );
+CREATE TABLE IF NOT EXISTS sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    rev INTEGER NOT NULL DEFAULT 0
+);
 CREATE INDEX IF NOT EXISTS idx_items_due ON schedule_items(due_date, due_time);
 CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id);
+CREATE INDEX IF NOT EXISTS idx_items_alarm ON schedule_items(alarm_enabled, alarm_fired, due_date);
 """
 
 PG_SCHEMA_STATEMENTS = (
@@ -134,6 +140,12 @@ PG_SCHEMA_STATEMENTS = (
     )""",
     "CREATE INDEX IF NOT EXISTS idx_items_due ON schedule_items(due_date, due_time)",
     "CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id)",
+    "CREATE INDEX IF NOT EXISTS idx_items_alarm ON schedule_items(alarm_enabled, alarm_fired, due_date)",
+    # sync_state는 마지막에 만든다: 지연 초기화 프로브가 이 테이블의 존재로 '초기화 완료'를 판단한다.
+    """CREATE TABLE IF NOT EXISTS sync_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        rev INTEGER NOT NULL DEFAULT 0
+    )""",
 )
 
 # 하위 호환을 위해 기존 이름도 유지한다.
@@ -418,6 +430,13 @@ SELECT i.*, m.name AS assignee_name,
        (SELECT COUNT(*) FROM item_comments c WHERE c.item_id = i.id) AS comment_count
 FROM schedule_items i LEFT JOIN members m ON m.id = i.assignee_id
 """
+# 목록 조회는 댓글 수를 한 번에 집계한다(행마다 상관 서브쿼리를 돌리지 않는다).
+ITEM_LIST_SELECT = """
+SELECT i.*, m.name AS assignee_name, COALESCE(cc.comment_count, 0) AS comment_count
+FROM schedule_items i LEFT JOIN members m ON m.id = i.assignee_id
+LEFT JOIN (SELECT item_id, COUNT(*) AS comment_count FROM item_comments GROUP BY item_id) cc
+       ON cc.item_id = i.id
+"""
 CHECKIN_SELECT = """
 SELECT c.*, m.name AS member_name, m.avatar_color
 FROM devotional_checkins c JOIN members m ON m.id = c.member_id
@@ -460,19 +479,125 @@ def _normalize_pg_url(url):
     return url
 
 
+# ---------- PostgreSQL 미니 커넥션 풀 ----------
+
+PG_POOL_SIZE = 2
+PG_IDLE_SECONDS = 240.0
+PG_CONNECT_OPTIONS = {
+    "connect_timeout": 5,
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+}
+PG_ACQUIRE_TIMEOUT = 30.0
+
+
+def _is_closed(raw):
+    # psycopg2: closed는 int(0=열림), psycopg3: bool
+    try:
+        return bool(raw.closed)
+    except Exception:
+        return True
+
+
+def _safe_close(raw):
+    try:
+        raw.close()
+    except Exception:
+        pass
+
+
+def _set_autocommit(raw, on):
+    if bool(raw.autocommit) != on:
+        raw.autocommit = on
+
+
+class _PgPool:
+    """드라이버와 무관한 작은 LIFO 풀. 최대 연결 수는 세마포어로 제한한다."""
+
+    def __init__(self, connect, max_size=PG_POOL_SIZE, idle_seconds=PG_IDLE_SECONDS, clock=time.monotonic):
+        self._connect = connect
+        self._slots = threading.BoundedSemaphore(max_size)
+        self._lock = threading.Lock()
+        self._idle = []  # [(raw, 마지막 사용 시각)] — 끝이 가장 최근
+        self._idle_seconds = idle_seconds
+        self._clock = clock
+
+    def acquire(self, fresh=False, timeout=PG_ACQUIRE_TIMEOUT):
+        if not self._slots.acquire(timeout=timeout):
+            raise RuntimeError("DB 연결을 기다리다 시간이 초과됐습니다.")
+        try:
+            raw = None if fresh else self._pop_idle()
+            return raw if raw is not None else self._connect()
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def _pop_idle(self):
+        now = self._clock()
+        stale, found = [], None
+        with self._lock:
+            while self._idle:
+                raw, used = self._idle.pop()
+                if now - used > self._idle_seconds or _is_closed(raw):
+                    stale.append(raw)
+                    continue
+                found = raw
+                break
+        for raw in stale:
+            _safe_close(raw)
+        return found
+
+    def release(self, raw, broken=False):
+        try:
+            if broken or _is_closed(raw):
+                _safe_close(raw)
+            else:
+                with self._lock:
+                    self._idle.append((raw, self._clock()))
+        finally:
+            self._slots.release()
+
+    @property
+    def idle_count(self):
+        with self._lock:
+            return len(self._idle)
+
+    def close(self):
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for raw, _ in idle:
+            _safe_close(raw)
+
+
+class _Session:
+    """요청 하나 동안 같은 스레드의 읽기가 공유하는 연결."""
+
+    def __init__(self):
+        self.raw = None      # PostgreSQL 원시 연결(지연 체크아웃)
+        self.sqlite = None   # SQLite 래퍼
+        self.closer = None
+
+
 class Database:
     def __init__(self, path=None, seed=True):
         pg_url = _detect_postgres_url(path)
         self._write_lock = threading.Lock()
+        self._tls = threading.local()
+        self._seed = seed
         if pg_url:
+            # 콜드스타트에서는 DB I/O를 하지 않는다. 첫 체크아웃 때 한 번만 확인한다.
             self.backend = "postgres"
             self._pg_url = _normalize_pg_url(pg_url)
             self._driver_name, self._pg_module, self._cursor_factory = _load_pg_driver()
+            self._pg_errors = tuple(
+                e for e in (getattr(self._pg_module, "OperationalError", None),
+                            getattr(self._pg_module, "InterfaceError", None)) if e)
+            self._pg_ready = False
+            self._ready_lock = threading.Lock()
+            self._pool = _PgPool(self._pg_connect)
             self.path = "postgresql (Neon)"
-            with self._write() as conn:
-                conn.execute("SELECT pg_advisory_xact_lock(7070707)")
-                for stmt in PG_SCHEMA_STATEMENTS:
-                    conn.execute(stmt)
         else:
             self.backend = "sqlite"
             self._pg_url = None
@@ -482,92 +607,246 @@ class Database:
             with self._connect() as conn:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(SQLITE_SCHEMA)
-        self._initialize(seed)
+            with self._write() as conn:
+                self._init_data(conn, seed)
+
+    # ----- 연결 -----
+
+    def _pg_connect(self):
+        return self._pg_module.connect(self._pg_url, **PG_CONNECT_OPTIONS)
+
+    def _wrap(self, raw):
+        return _PgConnWrapper(raw, self._driver_name, self._cursor_factory)
+
+    def _pg_checkout(self, fresh=False):
+        raw = self._pool.acquire(fresh=fresh)
+        try:
+            self._ensure_pg_ready(raw)
+        except BaseException:
+            self._pool.release(raw, broken=True)
+            raise
+        return raw
+
+    def _ensure_pg_ready(self, raw):
+        """프로세스당 1회: sync_state가 없을 때만 스키마·초기 데이터를 만든다."""
+        if self._pg_ready:
+            return
+        with self._ready_lock:
+            if self._pg_ready:
+                return
+            conn = self._wrap(raw)
+            _set_autocommit(raw, True)
+            row = conn.execute("SELECT to_regclass('public.sync_state') AS reg").fetchone()
+            if row["reg"] is None:
+                _set_autocommit(raw, False)
+                try:
+                    conn.execute("SELECT pg_advisory_xact_lock(7070707)")
+                    for stmt in PG_SCHEMA_STATEMENTS:
+                        conn.execute(stmt)
+                    self._init_data(conn, self._seed)
+                    raw.commit()
+                except BaseException:
+                    try:
+                        raw.rollback()
+                    except Exception:
+                        pass
+                    raise
+            self._pg_ready = True
+
+    def ensure_ready(self):
+        """수동 초기화(scripts/init_db.py)용. SQLite는 생성 시 이미 초기화된다."""
+        if self.backend == "postgres":
+            self._pool.release(self._pg_checkout())
+        return self.get_rev()
+
+    def close(self):
+        if self.backend == "postgres":
+            self._pool.close()
 
     @contextmanager
     def _connect(self):
-        if self.backend == "postgres":
-            raw = self._pg_module.connect(self._pg_url, connect_timeout=10)
-            conn = _PgConnWrapper(raw, self._driver_name, self._cursor_factory)
-            try:
-                yield conn
-            finally:
-                conn.close()
-        else:
-            raw = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
-            try:
-                raw.row_factory = sqlite3.Row
-                raw.execute("PRAGMA foreign_keys=ON")
-                yield _SqliteConnWrapper(raw)
-            finally:
-                raw.close()
+        """SQLite 연결 하나를 연다."""
+        raw = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
+        try:
+            raw.row_factory = sqlite3.Row
+            raw.execute("PRAGMA foreign_keys=ON")
+            yield _SqliteConnWrapper(raw)
+        finally:
+            raw.close()
 
     @contextmanager
     def _write(self):
-        if self.backend == "postgres":
-            with self._connect() as conn:
-                try:
-                    yield conn
-                except BaseException:
-                    conn.rollback()
-                    raise
-                conn.commit()
-        else:
-            with self._write_lock, self._connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    yield conn
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
-                conn.execute("COMMIT")
+        """SQLite 쓰기 트랜잭션."""
+        with self._write_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
 
-    def _initialize(self, seed):
-        with self._write() as conn:
-            if conn.is_postgres:
-                conn.execute("SELECT pg_advisory_xact_lock(7070708)")
-            now = _stamp()
-            conn.execute(
-                "INSERT INTO devotional_settings (id, updated_at) VALUES (1, ?)"
-                " ON CONFLICT (id) DO NOTHING",
-                (now,),
+    @contextmanager
+    def session(self):
+        """같은 요청 안의 여러 읽기가 연결 하나를 재사용한다(중첩 가능)."""
+        if getattr(self._tls, "session", None) is not None:
+            yield self
+            return
+        holder = _Session()
+        if self.backend == "sqlite":
+            holder.closer = self._connect()
+            holder.sqlite = holder.closer.__enter__()
+        self._tls.session = holder
+        try:
+            yield self
+        finally:
+            self._tls.session = None
+            if holder.closer is not None:
+                holder.closer.__exit__(None, None, None)
+            if holder.raw is not None:
+                self._pool.release(holder.raw)
+
+    # ----- 실행 -----
+
+    def last_write_rev(self):
+        return getattr(self._tls, "last_rev", None)
+
+    def clear_last_write_rev(self):
+        self._tls.last_rev = None
+
+    @staticmethod
+    def _bump_rev(conn):
+        if conn.is_postgres:
+            row = conn.execute("UPDATE sync_state SET rev = rev + 1 WHERE id = 1 RETURNING rev").fetchone()
+        else:
+            conn.execute("UPDATE sync_state SET rev = rev + 1 WHERE id = 1")
+            row = conn.execute("SELECT rev FROM sync_state WHERE id = 1").fetchone()
+        if row is None:
+            conn.execute("INSERT INTO sync_state (id, rev) VALUES (1, 1)")
+            return 1
+        return row["rev"]
+
+    def _read(self, fn):
+        if self.backend == "sqlite":
+            session = getattr(self._tls, "session", None)
+            if session is not None:
+                return fn(session.sqlite)
+            with self._connect() as conn:
+                return fn(conn)
+        return self._pg_run(fn, write=False)
+
+    def _transact(self, fn, bump=True):
+        """쓰기 트랜잭션. 커밋 직전에 전역 rev를 1 올린다(실패·롤백 시에는 올리지 않는다)."""
+        if self.backend == "sqlite":
+            with self._write() as conn:
+                result = fn(conn)
+                rev = self._bump_rev(conn) if bump else None
+            if rev is not None:
+                self._tls.last_rev = rev
+            return result
+        return self._pg_run(fn, write=True, bump=bump)
+
+    def _pg_run(self, fn, write, bump=True):
+        session = getattr(self._tls, "session", None)
+        for attempt in (0, 1):
+            if session is not None:
+                if session.raw is None:
+                    session.raw = self._pg_checkout(fresh=attempt > 0)
+                raw = session.raw
+            else:
+                raw = self._pg_checkout(fresh=attempt > 0)
+            broken = committing = False
+            try:
+                _set_autocommit(raw, not write)
+                conn = self._wrap(raw)
+                if not write:
+                    return fn(conn)
+                try:
+                    result = fn(conn)
+                    rev = self._bump_rev(conn) if bump else None
+                except BaseException:
+                    try:
+                        raw.rollback()
+                    except Exception:
+                        broken = True
+                    raise
+                committing = True
+                raw.commit()
+                if rev is not None:
+                    self._tls.last_rev = rev
+                return result
+            except self._pg_errors:
+                # 죽은 연결: 버린다. 커밋 전이면 새 연결로 한 번만 다시 시도한다.
+                broken = True
+                if committing or attempt:
+                    raise
+            finally:
+                if session is not None:
+                    if broken:
+                        self._pool.release(raw, broken=True)
+                        session.raw = None
+                    elif write:
+                        try:
+                            _set_autocommit(raw, True)
+                        except Exception:
+                            pass
+                else:
+                    self._pool.release(raw, broken=broken)
+        raise AssertionError("unreachable")
+
+    # ----- 초기 데이터 -----
+
+    def _init_data(self, conn, seed):
+        now = _stamp()
+        conn.execute(
+            "INSERT INTO devotional_settings (id, updated_at) VALUES (1, ?)"
+            " ON CONFLICT (id) DO NOTHING",
+            (now,),
+        )
+        conn.execute("INSERT INTO sync_state (id, rev) VALUES (1, 0) ON CONFLICT (id) DO NOTHING")
+        # 팀원은 삭제할 수 없으므로 팀원이 없으면 처음 만든 DB다.
+        if not seed or conn.execute("SELECT 1 FROM members LIMIT 1").fetchone():
+            return
+        member_ids = []
+        for name, role, color in SEED_MEMBERS:
+            member_ids.append(conn.insert_returning_id(
+                "INSERT INTO members (name, role, avatar_color, created_at) VALUES (?, ?, ?, ?)",
+                (name, role, color, now),
+            ))
+        first_item_id = None
+        for title, category, project, status, member_idx, day, due_time, priority, memo, checks in SEED_ITEMS:
+            item = {"due_date": "2026-12-%02d" % day, "due_time": due_time, "alarm_at": None}
+            # 첫 실행 때 이미 지난 샘플 알람이 한꺼번에 울리지 않게 한다.
+            fired = effective_alarm_at(item) <= now[:16]
+            item_id = conn.insert_returning_id(
+                "INSERT INTO schedule_items (title, category, project, assignee_id, status, priority,"
+                " due_date, due_time, alarm_fired, description, checklist_json, created_by,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (title, category, project, member_ids[member_idx - 1], status, priority,
+                 item["due_date"], due_time, int(fired), memo,
+                 json.dumps([{"text": t, "done": d} for t, d in checks], ensure_ascii=False),
+                 member_ids[0], now, now),
             )
-            # 팀원은 삭제할 수 없으므로 팀원이 없으면 처음 만든 DB다.
-            if not seed or conn.execute("SELECT 1 FROM members LIMIT 1").fetchone():
-                return
-            member_ids = []
-            for name, role, color in SEED_MEMBERS:
-                member_ids.append(conn.insert_returning_id(
-                    "INSERT INTO members (name, role, avatar_color, created_at) VALUES (?, ?, ?, ?)",
-                    (name, role, color, now),
-                ))
-            first_item_id = None
-            for title, category, project, status, member_idx, day, due_time, priority, memo, checks in SEED_ITEMS:
-                item = {"due_date": "2026-12-%02d" % day, "due_time": due_time, "alarm_at": None}
-                # 첫 실행 때 이미 지난 샘플 알람이 한꺼번에 울리지 않게 한다.
-                fired = effective_alarm_at(item) <= now[:16]
-                item_id = conn.insert_returning_id(
-                    "INSERT INTO schedule_items (title, category, project, assignee_id, status, priority,"
-                    " due_date, due_time, alarm_fired, description, checklist_json, created_by,"
-                    " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (title, category, project, member_ids[member_idx - 1], status, priority,
-                     item["due_date"], due_time, int(fired), memo,
-                     json.dumps([{"text": t, "done": d} for t, d in checks], ensure_ascii=False),
-                     member_ids[0], now, now),
-                )
-                if first_item_id is None:
-                    first_item_id = item_id
-            if first_item_id is not None and len(member_ids) >= 2:
-                conn.execute(
-                    "INSERT INTO item_comments (item_id, member_id, body, created_at) VALUES (?, ?, ?, ?)",
-                    (first_item_id, member_ids[1], "최종 자막 원고를 확인했어요. 이 버전으로 진행해 주세요.", now),
-                )
+            if first_item_id is None:
+                first_item_id = item_id
+        if first_item_id is not None and len(member_ids) >= 2:
+            conn.execute(
+                "INSERT INTO item_comments (item_id, member_id, body, created_at) VALUES (?, ?, ?, ?)",
+                (first_item_id, member_ids[1], "최종 자막 원고를 확인했어요. 이 버전으로 진행해 주세요.", now),
+            )
+
+    # 동기화 리비전
+
+    def get_rev(self):
+        def run(conn):
+            row = conn.execute("SELECT rev FROM sync_state WHERE id = 1").fetchone()
+            return row["rev"] if row else 0
+        return self._read(run)
 
     # 팀원
 
     def list_members(self):
-        with self._connect() as conn:
-            return [dict(r) for r in conn.execute("SELECT * FROM members ORDER BY id")]
+        return self._read(lambda conn: [dict(r) for r in conn.execute("SELECT * FROM members ORDER BY id")])
 
     def create_member(self, data):
         name = _text(data.get("name"), "이름", 20)
@@ -575,7 +854,8 @@ class Database:
         color = data.get("avatar_color") or "#4F46E5"
         if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
             raise ValidationError("아바타 색상은 #RRGGBB 형식이어야 합니다.")
-        with self._write() as conn:
+
+        def run(conn):
             if conn.execute("SELECT 1 FROM members WHERE name = ?", (name,)).fetchone():
                 raise ConflictError("같은 이름의 팀원이 이미 있습니다.")
             new_id = conn.insert_returning_id(
@@ -583,6 +863,7 @@ class Database:
                 (name, role, color, _stamp()),
             )
             return dict(conn.execute("SELECT * FROM members WHERE id = ?", (new_id,)).fetchone())
+        return self._transact(run)
 
     # 일정
 
@@ -593,8 +874,7 @@ class Database:
         return _item_dict(row)
 
     def get_item(self, item_id):
-        with self._connect() as conn:
-            return self._get_item(conn, item_id)
+        return self._read(lambda conn: self._get_item(conn, item_id))
 
     def list_items(self, category=None, status=None, project=None, assignee_id=None, q=None):
         where, params = [], []
@@ -617,16 +897,16 @@ class Database:
             columns = ("i.title", "i.project", "i.description", "m.name")
             where.append("(" + " OR ".join(c + " LIKE ? ESCAPE '\\'" for c in columns) + ")")
             params.extend([pattern] * len(columns))
-        sql = ITEM_SELECT + (" WHERE " + " AND ".join(where) if where else "")
-        with self._connect() as conn:
-            rows = conn.execute(sql + " ORDER BY i.due_date, i.due_time, i.id", params)
-            return [_item_dict(r) for r in rows]
+        sql = ITEM_LIST_SELECT + (" WHERE " + " AND ".join(where) if where else "")
+        return self._read(lambda conn: [
+            _item_dict(r) for r in conn.execute(sql + " ORDER BY i.due_date, i.due_time, i.id", params)])
 
     def create_item(self, data):
         for key, label in (("title", "제목"), ("category", "카테고리"), ("due_date", "마감일")):
             if not data.get(key):
                 raise ValidationError("%s을(를) 입력해 주세요." % label)
-        with self._write() as conn:
+
+        def run(conn):
             fields = _item_fields(conn, data)
             fields["created_by"] = _member_id(conn, data.get("created_by"), "작성자")
             fields["created_at"] = fields["updated_at"] = _stamp()
@@ -637,9 +917,10 @@ class Database:
                 list(fields.values()),
             )
             return self._get_item(conn, new_id)
+        return self._transact(run)
 
     def update_item(self, item_id, data):
-        with self._write() as conn:
+        def run(conn):
             before = self._get_item(conn, item_id)
             fields = _item_fields(conn, data)
             if not fields:
@@ -660,11 +941,13 @@ class Database:
                 list(fields.values()) + [item_id],
             )
             return self._get_item(conn, item_id)
+        return self._transact(run)
 
     def delete_item(self, item_id):
-        with self._write() as conn:
+        def run(conn):
             if not conn.execute("DELETE FROM schedule_items WHERE id = ?", (item_id,)).rowcount:
                 raise NotFoundError("일정을 찾을 수 없습니다.")
+        return self._transact(run)
 
     # 댓글
 
@@ -672,15 +955,19 @@ class Database:
         FROM item_comments c LEFT JOIN members m ON m.id = c.member_id"""
 
     def list_comments(self, item_id):
-        with self._connect() as conn:
-            self._get_item(conn, item_id)
+        def run(conn):
+            if not conn.execute("SELECT 1 FROM schedule_items WHERE id = ?", (item_id,)).fetchone():
+                raise NotFoundError("일정을 찾을 수 없습니다.")
             return [dict(r) for r in conn.execute(
                 self._COMMENT_SELECT + " WHERE c.item_id = ? ORDER BY c.id", (item_id,))]
+        return self._read(run)
 
     def create_comment(self, item_id, data):
         body = _text(data.get("body"), "댓글", 500)
-        with self._write() as conn:
-            self._get_item(conn, item_id)
+
+        def run(conn):
+            if not conn.execute("SELECT 1 FROM schedule_items WHERE id = ?", (item_id,)).fetchone():
+                raise NotFoundError("일정을 찾을 수 없습니다.")
             member_id = _member_id(conn, data.get("member_id"), "작성자", required=True)
             new_id = conn.insert_returning_id(
                 "INSERT INTO item_comments (item_id, member_id, body, created_at) VALUES (?, ?, ?, ?)",
@@ -688,30 +975,37 @@ class Database:
             )
             return dict(conn.execute(
                 self._COMMENT_SELECT + " WHERE c.id = ?", (new_id,)).fetchone())
+        return self._transact(run)
 
     # 일정 알람
 
     def due_alarms(self, now=None):
-        current = (now or proverbs.now_kst()).strftime("%Y-%m-%dT%H:%M")
-        with self._connect() as conn:
-            rows = conn.execute(
-                ITEM_SELECT + " WHERE i.alarm_enabled = 1 AND i.alarm_fired = 0 AND i.status != 'done'")
-            items = [_item_dict(r) for r in rows]
+        moment = now or proverbs.now_kst()
+        current = moment.strftime("%Y-%m-%dT%H:%M")
+        tomorrow = (moment.date() + timedelta(days=1)).isoformat()
+        # SQL로 내일까지의 후보만 추린 뒤 아래에서 정확한 알람 시각으로 거른다.
+        # 직접 지정한 alarm_at은 마감일과 무관하게 alarm_at 자체로 비교해 누락되지 않게 한다.
+        sql = (ITEM_SELECT + " WHERE i.alarm_enabled = 1 AND i.alarm_fired = 0 AND i.status <> 'done'"
+               " AND ((i.alarm_at IS NOT NULL AND i.alarm_at <= ?)"
+               " OR (i.alarm_at IS NULL AND i.due_date <= ?))")
+        items = self._read(lambda conn: [
+            _item_dict(r) for r in conn.execute(sql, (tomorrow + "T23:59", tomorrow))])
         return sorted((i for i in items if i["effective_alarm_at"] <= current),
                       key=lambda i: i["effective_alarm_at"])
 
     def ack_alarm(self, item_id):
-        with self._write() as conn:
+        def run(conn):
             self._get_item(conn, item_id)
             conn.execute("UPDATE schedule_items SET alarm_fired = 1, updated_at = ? WHERE id = ?",
                          (_stamp(), item_id))
             return self._get_item(conn, item_id)
+        return self._transact(run)
 
     # 잠언 설정 · 체크인
 
     def get_settings(self):
-        with self._connect() as conn:
-            return _settings_dict(conn.execute("SELECT * FROM devotional_settings WHERE id = 1").fetchone())
+        return self._read(lambda conn: _settings_dict(
+            conn.execute("SELECT * FROM devotional_settings WHERE id = 1").fetchone()))
 
     def update_settings(self, data):
         validators = {
@@ -725,17 +1019,18 @@ class Database:
         if not fields:
             raise ValidationError("변경할 설정이 없습니다.")
         fields["updated_at"] = _stamp()
-        with self._write() as conn:
+
+        def run(conn):
             conn.execute(
                 "UPDATE devotional_settings SET %s WHERE id = 1" % ", ".join(k + " = ?" for k in fields),
                 list(fields.values()))
             return _settings_dict(conn.execute("SELECT * FROM devotional_settings WHERE id = 1").fetchone())
+        return self._transact(run)
 
     def list_checkins(self, first, last=None):
-        with self._connect() as conn:
-            return [dict(r) for r in conn.execute(
-                CHECKIN_SELECT + " WHERE c.target_date BETWEEN ? AND ? ORDER BY c.target_date, c.id",
-                (first, last or first))]
+        return self._read(lambda conn: [dict(r) for r in conn.execute(
+            CHECKIN_SELECT + " WHERE c.target_date BETWEEN ? AND ? ORDER BY c.target_date, c.id",
+            (first, last or first))])
 
     def create_checkin(self, data):
         today = proverbs.now_kst().date()
@@ -745,7 +1040,8 @@ class Database:
             raise ValidationError("아직 오지 않은 날의 말씀은 미리 확인할 수 없습니다.")
         note = _text(data.get("note") or "", "묵상 메모", 300, required=False)
         day_number = proverbs.resolve(target, self.get_settings())["day_number"]
-        with self._write() as conn:
+
+        def run(conn):
             member_id = _member_id(conn, data.get("member_id"), "팀원", required=True)
             # 다시 확인해도 최초 확인 시각을 지키고, 메모는 새로 쓴 경우에만 바꾼다.
             conn.execute(
@@ -756,3 +1052,4 @@ class Database:
             return dict(conn.execute(
                 CHECKIN_SELECT + " WHERE c.target_date = ? AND c.member_id = ?",
                 (target.isoformat(), member_id)).fetchone())
+        return self._transact(run)

@@ -173,6 +173,9 @@ export class AlarmEngine {
     this.itemSnooze = new Map(); // item id → 다시 알릴 시각
     this.bannerKey = '';
     this.day = kst().date;
+    this.candidateSource = null;
+    this.candidateIds = new Set();
+    this.candidateList = [];
   }
 
   start() {
@@ -257,15 +260,28 @@ export class AlarmEngine {
     this.checkItems();
   }
 
+  /** 일정 목록이 바뀌었음을 알린다. 다음 검사 때 알람 후보를 다시 만든다. */
+  itemsChanged() { this.candidateSource = null; }
+
+  /** 켜져 있고 아직 울리지 않은 미완료 일정만 캐시한다. items 배열이 바뀔 때만 다시 만든다. */
+  candidates() {
+    const { items } = this.h.getState();
+    if (this.candidateSource !== items) {
+      this.candidateSource = items;
+      this.candidateIds = new Set(items.map(item => item.id));
+      this.candidateList = items.filter(i => i.alarm_enabled && !i.alarm_fired && i.status !== 'done');
+    }
+    return this.candidateList;
+  }
+
   /** 서버가 알려 준 알람과 화면의 일정으로 직접 계산한 알람을 합친다. */
   dueItems() {
-    const { items } = this.h.getState();
+    const list = this.candidates();
     const current = kst();
     const stamp = `${current.date}T${current.time}`;
-    const local = new Map(items.map(item => [item.id, item]));
     const isDue = i => i.alarm_enabled && !i.alarm_fired && i.status !== 'done' && i.effective_alarm_at <= stamp;
-    const extra = this.serverDue.filter(item => !local.has(item.id) && !this.h.isDeleted(item.id));
-    return [...items, ...extra]
+    const extra = this.serverDue.filter(item => !this.candidateIds.has(item.id) && !this.h.isDeleted(item.id));
+    return [...list, ...extra]
       .filter(item => isDue(item) && !(this.itemSnooze.get(item.id) > now()))
       .sort((a, b) => a.effective_alarm_at.localeCompare(b.effective_alarm_at));
   }

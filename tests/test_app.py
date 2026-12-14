@@ -534,5 +534,333 @@ class VercelAndPostgresTest(unittest.TestCase):
                 res.read()
 
 
+
+class SyncRevTest(ServerCase):
+    def write(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        return self.raw(method, path, data, {"Content-Type": "application/json"})
+
+    def test_rev_increments_only_on_successful_writes(self):
+        start = self.db.get_rev()
+        status, _, headers = self.write("POST", "/api/items", {"title": "rev", "category": "dev", "due_date": "2026-12-20"})
+        self.assertEqual(status, 201)
+        self.assertEqual(self.db.get_rev(), start + 1)
+        self.assertEqual(headers["X-Sync-Rev"], str(start + 1))
+        # 트랜잭션 안에서 실패한 검증(없는 담당자)과 변경 없음은 rev를 올리지 않는다.
+        for method, path, body in (("POST", "/api/items", {"title": "x", "category": "dev", "due_date": "2026-12-20", "assignee_id": 999}),
+                                   ("PATCH", "/api/items/1", {}),
+                                   ("PATCH", "/api/items/1", {"assignee_id": 999}),
+                                   ("DELETE", "/api/items/9999", None),
+                                   ("POST", "/api/members", {"name": "리더"})):
+            with self.subTest(method=method, body=body):
+                status, _, headers = self.write(method, path, body)
+                self.assertGreaterEqual(status, 400)
+                self.assertIsNone(headers["X-Sync-Rev"])
+                self.assertEqual(self.db.get_rev(), start + 1)
+        self.api("POST", "/api/devotional/checkin", {"member_id": 1}, 201)
+        self.api("PATCH", "/api/devotional/settings", {"alarm_time": "06:45"})
+        self.assertEqual(self.db.get_rev(), start + 3)
+
+    def test_conditional_bootstrap(self):
+        full = self.api("GET", "/api/bootstrap")
+        self.assertTrue(full["changed"])
+        rev, day = full["rev"], full["devotional"]["date"]
+        self.assertEqual(day, "2026-12-13")
+        same = self.api("GET", "/api/bootstrap?rev=%d&day=%s" % (rev, day))
+        self.assertEqual(set(same), {"changed", "rev", "server_time"})
+        self.assertEqual((same["changed"], same["rev"]), (False, rev))
+        # 변경이 있으면 전체 응답
+        self.new_item(title="변경")
+        changed = self.api("GET", "/api/bootstrap?rev=%d&day=%s" % (rev, day))
+        self.assertTrue(changed["changed"])
+        self.assertEqual(changed["rev"], rev + 1)
+        self.assertIn("변경", [i["title"] for i in changed["items"]])
+        self.assertEqual(changed["checkins"], changed["devotional"]["checkins"])
+        # 날짜가 다르면 rev가 같아도 전체 응답
+        stale_day = self.api("GET", "/api/bootstrap?rev=%d&day=2026-12-12" % changed["rev"])
+        self.assertTrue(stale_day["changed"])
+        self.assertEqual(len(stale_day["calendar"]["days"]), 31)
+
+    def test_bootstrap_matches_standalone_endpoints(self):
+        self.api("POST", "/api/devotional/checkin", {"member_id": 2, "note": "감사"}, 201)
+        boot = self.api("GET", "/api/bootstrap")
+        today = self.api("GET", "/api/devotional/today")
+        calendar = self.api("GET", "/api/devotional/calendar")
+        self.assertEqual(boot["calendar"], calendar)
+        for key in ("date", "day_number", "checkins", "settings", "reading"):
+            self.assertEqual(boot["devotional"][key], today[key])
+        counts = {i["id"]: i["comment_count"] for i in boot["items"]}
+        self.assertEqual(counts[1], 1)
+        self.assertEqual(self.api("GET", "/api/items/1")["item"]["comment_count"], 1)
+
+    def test_explicit_alarm_far_before_due_is_not_dropped(self):
+        far = self.new_item(due_date="2026-12-30", due_time="18:00", alarm_at="2026-12-13T07:00")
+        near = self.new_item(due_date="2026-12-14", due_time="00:10")  # 기본 알람 12-13 23:40
+        ids = [i["id"] for i in self.api("GET", "/api/alarms/due")["alarms"]]
+        self.assertIn(far["id"], ids)
+        self.assertNotIn(near["id"], ids)
+        self.set_now("2026-12-13T23:41:00")
+        ids = [i["id"] for i in self.api("GET", "/api/alarms/due")["alarms"]]
+        self.assertIn(near["id"], ids)
+
+
+class StaticCacheHeaderTest(ServerCase):
+    def test_cdn_header_only_on_vercel(self):
+        _, _, headers = self.raw("GET", "/app.js")
+        self.assertIsNone(headers["Vercel-CDN-Cache-Control"])
+        with mock.patch.dict(os.environ, {"VERCEL": "1"}):
+            _, _, headers = self.raw("GET", "/app.js", headers={"Host": "x.vercel.app"})
+        self.assertEqual(headers["Vercel-CDN-Cache-Control"], "public, s-maxage=86400, stale-while-revalidate=604800")
+        self.assertEqual(headers["Cache-Control"], "no-cache")
+        self.assertTrue(headers["Content-Security-Policy"])
+
+
+class _FakeOperationalError(Exception):
+    pass
+
+
+class _FakeInterfaceError(Exception):
+    pass
+
+
+class _FakeServer:
+    def __init__(self, ready=True):
+        self.ready = ready
+        self.rev = 0
+        self.statements = []
+        self.connections = []
+
+
+class _FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+        self.rows = []
+        self.rowcount = 0
+
+    def execute(self, sql, params=None):
+        conn, server = self.conn, self.conn.server
+        if conn.closed:
+            raise _FakeInterfaceError("connection already closed")
+        if conn.fail_next:
+            error, conn.fail_next = conn.fail_next, None
+            conn.closed = 1
+            raise error("server closed the connection unexpectedly")
+        server.statements.append(sql)
+        self.rows = []
+        if "to_regclass" in sql:
+            self.rows = [{"reg": "sync_state" if server.ready else None}]
+        elif sql.startswith("CREATE TABLE IF NOT EXISTS sync_state"):
+            conn.pending_ready = True
+        elif sql.startswith("UPDATE sync_state"):
+            conn.pending_rev = (conn.pending_rev or server.rev) + 1
+            self.rows = [{"rev": conn.pending_rev}]
+        elif sql.startswith("SELECT rev FROM sync_state"):
+            self.rows = [{"rev": server.rev}]
+        elif sql.startswith("SELECT * FROM members"):
+            self.rows = [{"id": 1, "name": "리더"}]
+        elif "devotional_settings" in sql and sql.startswith("INSERT"):
+            pass
+        elif sql.startswith("SELECT 1 FROM members"):
+            self.rows = [{"x": 1}]
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class _FakeConn:
+    def __init__(self, server):
+        self.server = server
+        self.autocommit = False
+        self.closed = 0
+        self.fail_next = None
+        self.fail_commit = None
+        self.commits = 0
+        self.pending_rev = None
+        self.pending_ready = False
+
+    def cursor(self, cursor_factory=None):
+        return _FakeCursor(self)
+
+    def commit(self):
+        self.commits += 1
+        if self.fail_commit:
+            error, self.fail_commit = self.fail_commit, None
+            self.closed = 1
+            raise error("connection lost during commit")
+        if self.pending_rev is not None:
+            self.server.rev = self.pending_rev
+        if self.pending_ready:
+            self.server.ready = True
+        self.pending_rev, self.pending_ready = None, False
+
+    def rollback(self):
+        if self.closed:
+            raise _FakeInterfaceError("closed")
+        self.pending_rev, self.pending_ready = None, False
+
+    def close(self):
+        self.closed = 1
+
+
+class _FakeDriver:
+    OperationalError = _FakeOperationalError
+    InterfaceError = _FakeInterfaceError
+
+    def __init__(self, server):
+        self.server = server
+        self.connect_kwargs = []
+
+    def connect(self, url, **kwargs):
+        self.connect_kwargs.append(kwargs)
+        conn = _FakeConn(self.server)
+        self.server.connections.append(conn)
+        return conn
+
+
+class PgPoolTest(unittest.TestCase):
+    def make(self, ready=True):
+        from app import db as db_mod
+        self.server = _FakeServer(ready)
+        self.driver = _FakeDriver(self.server)
+        patcher = mock.patch.object(db_mod, "_load_pg_driver", return_value=("psycopg2", self.driver, None))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        db = Database("postgresql://u:p@host/db")
+        self.addCleanup(db.close)
+        return db
+
+    def test_lazy_init_and_probe_skip(self):
+        db = self.make(ready=True)
+        self.assertEqual(self.server.connections, [])  # 생성자는 DB I/O를 하지 않는다
+        self.assertEqual(db.get_rev(), 0)
+        self.assertEqual(db.list_members(), [{"id": 1, "name": "리더"}])
+        self.assertEqual(len(self.server.connections), 1)  # 연결 재사용
+        joined = "\n".join(self.server.statements)
+        self.assertEqual(joined.count("to_regclass"), 1)
+        self.assertNotIn("pg_advisory", joined)
+        self.assertNotIn("CREATE", joined)
+        kwargs = self.driver.connect_kwargs[0]
+        self.assertEqual((kwargs["connect_timeout"], kwargs["keepalives"], kwargs["keepalives_idle"],
+                          kwargs["keepalives_interval"], kwargs["keepalives_count"]), (5, 1, 30, 10, 3))
+        self.assertTrue(self.server.connections[0].autocommit)  # 읽기는 autocommit
+
+    def test_missing_sync_state_runs_migration_once(self):
+        db = self.make(ready=False)
+        db.get_rev()
+        db.get_rev()
+        joined = "\n".join(self.server.statements)
+        self.assertEqual(joined.count("to_regclass"), 1)
+        self.assertEqual(joined.count("pg_advisory_xact_lock"), 1)
+        self.assertIn("CREATE TABLE IF NOT EXISTS sync_state", joined)
+        self.assertIn("idx_items_alarm", joined)
+        self.assertTrue(self.server.ready)
+        self.assertEqual(self.server.connections[0].commits, 1)
+
+    def test_write_bumps_rev_and_sets_thread_local(self):
+        db = self.make()
+        seen = []
+
+        def fn(conn):
+            seen.append(conn._raw.autocommit)
+            return "ok"
+        self.assertEqual(db._transact(fn), "ok")
+        self.assertEqual(seen, [False])  # 쓰기는 트랜잭션
+        self.assertEqual((self.server.rev, db.last_write_rev()), (1, 1))
+
+        def bad(conn):
+            from app.db import ValidationError
+            raise ValidationError("x")
+        db.clear_last_write_rev()
+        with self.assertRaises(Exception):
+            db._transact(bad)
+        self.assertEqual((self.server.rev, db.last_write_rev()), (1, None))
+        self.assertEqual(len(self.server.connections), 1)  # 검증 실패는 연결을 버리지 않는다
+
+    def test_dead_pooled_connection_is_replaced_once(self):
+        db = self.make()
+        db.get_rev()
+        first = self.server.connections[0]
+        first.fail_next = _FakeOperationalError
+        self.assertEqual(db.get_rev(), 0)
+        self.assertEqual(len(self.server.connections), 2)
+        self.assertTrue(first.closed)
+        self.assertEqual(db._pool.idle_count, 1)
+        # 재시도도 실패하면 그대로 올린다(무한 재시도 없음).
+        calls = []
+
+        def always_dead(conn):
+            calls.append(1)
+            raise _FakeOperationalError("down")
+        with self.assertRaises(_FakeOperationalError):
+            db._transact(always_dead)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.server.rev, 0)
+
+    def test_error_before_commit_retries_write(self):
+        db = self.make()
+        calls = []
+
+        def flaky(conn):
+            calls.append(1)
+            if len(calls) == 1:
+                raise _FakeOperationalError("SSL connection has been closed unexpectedly")
+            return "saved"
+        self.assertEqual(db._transact(flaky), "saved")
+        self.assertEqual((len(calls), self.server.rev), (2, 1))
+
+    def test_commit_error_is_never_retried(self):
+        db = self.make()
+        db.get_rev()
+        conn = self.server.connections[0]
+        conn.fail_commit = _FakeOperationalError
+        calls = []
+        with self.assertRaises(_FakeOperationalError):
+            db._transact(lambda c: calls.append(1))
+        self.assertEqual((len(calls), conn.commits), (1, 1))
+        self.assertEqual(len(self.server.connections), 1)
+        self.assertEqual(db._pool.idle_count, 0)  # 죽은 연결은 풀로 돌아가지 않는다
+
+    def test_pool_waits_when_exhausted(self):
+        db = self.make()
+        a = db._pool.acquire()
+        b = db._pool.acquire()
+        result = []
+        worker = threading.Thread(target=lambda: result.append(db.list_members()))
+        worker.start()
+        worker.join(0.2)
+        self.assertTrue(worker.is_alive())  # 최대 2개: 반납될 때까지 기다린다
+        db._pool.release(a)
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result, [[{"id": 1, "name": "리더"}]])
+        self.assertEqual(len(self.server.connections), 2)
+        db._pool.release(b)
+
+    def test_idle_connections_expire(self):
+        db = self.make()
+        clock = [1000.0]
+        db._pool._clock = lambda: clock[0]
+        db.get_rev()
+        clock[0] += 241
+        db.get_rev()
+        self.assertEqual(len(self.server.connections), 2)
+        self.assertTrue(self.server.connections[0].closed)
+
+    def test_session_reuses_one_connection(self):
+        db = self.make()
+        with db.session():
+            db.get_rev()
+            db.list_members()
+            db._transact(lambda c: None)
+            db.get_rev()
+            self.assertEqual(db._pool.idle_count, 0)
+        self.assertEqual(len(self.server.connections), 1)
+        self.assertEqual(db._pool.idle_count, 1)
+        self.assertTrue(self.server.connections[0].autocommit)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ CONTENT_TYPES = {
     ".json": "application/manifest+json; charset=utf-8",
     ".svg": "image/svg+xml",
 }
+STATIC_CDN_CACHE = "public, s-maxage=86400, stale-while-revalidate=604800"
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
@@ -60,36 +61,59 @@ def server_time():
     return int(proverbs.now_kst().timestamp() * 1000)
 
 
-def today_response(db, target=None):
-    settings = db.get_settings()
+def today_response(db, target=None, settings=None, checkins=None):
+    """settings/checkins를 넘기면 이미 읽은 값을 재사용한다(checkins는 해당 날짜분이어야 한다)."""
+    settings = settings if settings is not None else db.get_settings()
     payload = proverbs.today_payload(settings, target)
-    payload["checkins"] = db.list_checkins(payload["date"])
+    payload["checkins"] = checkins if checkins is not None else db.list_checkins(payload["date"])
     payload["settings"] = settings
     payload["server_time"] = server_time()
     return payload
 
 
-def calendar_response(db):
-    settings = db.get_settings()
+def calendar_response(db, settings=None, checkins=None):
+    """checkins를 넘기면 달력 기간 밖의 체크인은 걸러 쓴다."""
+    settings = settings if settings is not None else db.get_settings()
     calendar = proverbs.calendar_payload(settings)
+    first, last = calendar["start_date"], calendar["end_date"]
+    if checkins is None:
+        checkins = db.list_checkins(first, last)
     by_date = {}
-    for checkin in db.list_checkins(calendar["start_date"], calendar["end_date"]):
-        by_date.setdefault(checkin["target_date"], []).append(checkin)
+    for checkin in checkins:
+        if first <= checkin["target_date"] <= last:
+            by_date.setdefault(checkin["target_date"], []).append(checkin)
     return proverbs.calendar_payload(settings, by_date)
 
 
 def api_bootstrap(ctx):
-    today = today_response(ctx.db)
+    db = ctx.db
+    with db.session():
+        # rev를 가장 먼저 읽는다: 이후 쓰기가 끼어들어도 다음 폴링에서 다시 받게 된다.
+        rev = db.get_rev()
+        day = proverbs.now_kst().date().isoformat()
+        if ctx.query.get("rev") == str(rev) and ctx.query.get("day") == day:
+            return 200, {"changed": False, "rev": rev, "server_time": server_time()}
+        settings = db.get_settings()
+        members = db.list_members()
+        items = db.list_items()
+        span = proverbs.calendar_payload(settings)
+        first = min(span["start_date"], day)
+        last = max(span["end_date"], day)
+        checkins = db.list_checkins(first, last)
+    today_checkins = [c for c in checkins if c["target_date"] == day]
+    today = today_response(db, settings=settings, checkins=today_checkins)
     return 200, {
-        "members": ctx.db.list_members(),
-        "items": ctx.db.list_items(),
+        "members": members,
+        "items": items,
         "devotional": today,
-        "calendar": calendar_response(ctx.db),
-        "settings": today["settings"],
-        "checkins": today["checkins"],
+        "calendar": calendar_response(db, settings=settings, checkins=checkins),
+        "settings": settings,
+        "checkins": today_checkins,
         "server_time": server_time(),
         "sync_mode": "poll" if os.environ.get("VERCEL") else "sse",
-        "storage": ctx.db.backend,
+        "storage": db.backend,
+        "rev": rev,
+        "changed": True,
     }
 
 
@@ -361,9 +385,17 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(body, dict):
                         raise HTTPError(400, "JSON 객체를 보내 주세요.")
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
-            context = Context(self._get_db(), self._get_broker(), query, body)
+            db = self._get_db()
+            context = Context(db, self._get_broker(), query, body)
+            if method != "GET":
+                db.clear_last_write_rev()
             status, payload = handler(context, *map(int, match.groups()))
-            self._send_json(status, payload)
+            extra = {}
+            if method != "GET" and status < 400:
+                rev = db.last_write_rev()
+                if rev is not None:
+                    extra["X-Sync-Rev"] = str(rev)
+            self._send_json(status, payload, extra)
             return
         if allowed:
             raise HTTPError(405, "지원하지 않는 요청 방식입니다.")
@@ -373,11 +405,15 @@ class Handler(BaseHTTPRequestHandler):
         path = resolve_static(url_path)
         if not path:
             raise HTTPError(404, "파일을 찾을 수 없습니다.")
-        self._send(200, path.read_bytes(), CONTENT_TYPES[path.suffix], {
+        headers = {
             "Cache-Control": "no-cache",
             "Content-Security-Policy": CSP,
             "Referrer-Policy": "same-origin",
-        })
+        }
+        if os.environ.get("VERCEL"):
+            # 브라우저는 매번 재검증하고, Vercel CDN은 배포 단위로 캐시해 함수 호출을 줄인다.
+            headers["Vercel-CDN-Cache-Control"] = STATIC_CDN_CACHE
+        self._send(200, path.read_bytes(), CONTENT_TYPES[path.suffix], headers)
 
     def _serve_events(self):
         if os.environ.get("VERCEL"):
@@ -413,9 +449,12 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self._get_broker().unsubscribe(subscription)
 
-    def _send_json(self, status, payload):
+    def _send_json(self, status, payload, extra_headers=None):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send(status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
+        headers = {"Cache-Control": "no-store"}
+        if extra_headers:
+            headers.update(extra_headers)
+        self._send(status, body, "application/json; charset=utf-8", headers)
 
     def _send(self, status, body, content_type, headers):
         self.send_response(status)

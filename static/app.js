@@ -59,28 +59,62 @@ const state = {
   year: 0, month: 0, itemId: null, comments: [],
   customAlarm: false, // 드로어에서 '직접 지정'을 골라 입력 칸을 연 상태
   reading: null, // 열려 있는 잠언 모달
+  rev: null, // 마지막으로 전체를 받은 서버 동기화 리비전
+  dataDay: null, // 그 데이터의 KST 날짜
+  laneLimit: {}, listLimit: 0, // 보드 레인·목록에 그릴 개수(더보기)
 };
+const PAGE = 50;
 const deletedIds = new Set();
 const commentCache = new Map();
 const seenComments = new Set();
+// 서버 확정본과, 응답을 기다리는 로컬 변경(오버레이)을 분리한다.
+const confirmedItems = new Map();
+const pendingPatches = new Map(); // item id → [{ seq, patch }]
+const pendingDeletes = new Set();
+const patchQueues = new Map(); // item id → 직렬 전송 체인
+const sendingComments = new Map(); // item id → [{ key, body, failed }]
+let patchSeq = 0;
+let mutationEpoch = 0; // 쓰기 요청이 시작·끝날 때마다 증가 → 그 사이에 출발한 bootstrap 응답은 버린다
 let drawerOrigin;
 
 // ---------- API ----------
 
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, { timeout = 0 } = {}) {
+  const write = method !== 'GET';
+  if (write) mutationEpoch++;
+  const controller = timeout && typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller && setTimeout(() => controller.abort(), timeout);
   let response;
+  let data;
   try {
-    response = await fetch(path, {
-      method, cache: 'no-store',
-      headers: body ? { 'Content-Type': 'application/json' } : {},
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    throw new Error('서버에 연결할 수 없습니다. 잠시 뒤 다시 시도해 주세요.');
+    try {
+      response = await fetch(path, {
+        method, cache: 'no-store',
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller?.signal,
+      });
+    } catch {
+      throw new Error('서버에 연결할 수 없습니다. 잠시 뒤 다시 시도해 주세요.');
+    }
+    data = await response.json().catch(() => ({}));
+  } finally {
+    clearTimeout(timer);
+    if (write) mutationEpoch++;
   }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || '요청을 처리하지 못했습니다.');
+  if (write && response.ok) noteWriteRev(response.headers.get('X-Sync-Rev'));
+  if (!response.ok) {
+    const error = new Error(data.error || '요청을 처리하지 못했습니다.');
+    error.status = response.status;
+    throw error;
+  }
   return data;
+}
+
+/** 내 쓰기가 서버 rev를 정확히 1 올렸다면 다음 폴링이 전체를 다시 받지 않게 바로 채택한다. */
+function noteWriteRev(raw) {
+  const rev = Number(raw);
+  if (raw && Number.isInteger(rev) && state.rev !== null && rev === state.rev + 1) state.rev = rev;
 }
 
 /** 실패하면 안내를 띄우고 undefined를 돌려준다. */
@@ -96,23 +130,56 @@ const findItem = id => state.items.find(i => i.id === id);
 const isOpen = item => item.status !== 'done';
 const dueOrder = (a, b) => `${a.due_date}${a.due_time}`.localeCompare(`${b.due_date}${b.due_time}`) || a.id - b.id;
 
+/** 로컬 변경을 서버 확정본 위에 겹친 결과(화면에 보이는 값)를 계산한다. */
+function overlay(item, patch) {
+  const next = { ...item, ...patch };
+  if ('assignee_id' in patch) next.assignee_name = member(patch.assignee_id)?.name ?? null;
+  if (['alarm_at', 'due_date', 'due_time'].some(key => key in patch)) {
+    next.effective_alarm_at = next.alarm_at || minutesBefore(next.due_date, next.due_time, 30);
+  }
+  return next;
+}
+
+function recomputeItems() {
+  const items = [];
+  for (const [id, item] of confirmedItems) {
+    if (deletedIds.has(id) || pendingDeletes.has(id)) continue;
+    let current = item;
+    for (const { patch } of pendingPatches.get(id) || []) current = overlay(current, patch);
+    items.push(current);
+  }
+  // 항상 새 배열을 만든다: 알람 엔진은 배열이 바뀐 것으로 후보를 다시 만든다.
+  state.items = items.sort(dueOrder);
+  engine.itemsChanged(); // 모듈 초기화 이후에만 호출된다
+}
+
+/** 댓글 수는 확정본과 화면 값을 함께 바꾼다(오버레이 재계산 때 잃지 않게). */
+function setCommentCount(id, count) {
+  const confirmed = confirmedItems.get(id);
+  if (confirmed) confirmed.comment_count = count;
+  const shown = findItem(id);
+  if (shown) shown.comment_count = count;
+}
+
 function upsertItem(item) {
   if (deletedIds.has(item.id)) return;
-  const index = state.items.findIndex(i => i.id === item.id);
-  if (index < 0) state.items.push(item);
+  const existing = confirmedItems.get(item.id);
+  if (!existing) confirmedItems.set(item.id, item);
   // 늦게 도착한 응답이 최신 변경을 덮지 않게 한다.
-  else if (item.updated_at >= state.items[index].updated_at) {
-    const previousCount = state.items[index].comment_count || 0;
+  else if (item.updated_at >= existing.updated_at) {
+    const previousCount = existing.comment_count || 0;
     if (item.comment_count > previousCount) commentCache.delete(item.id);
-    state.items[index] = { ...item, comment_count: Math.max(previousCount, item.comment_count || 0) };
+    confirmedItems.set(item.id, { ...item, comment_count: Math.max(previousCount, item.comment_count || 0) });
   }
-  state.items.sort(dueOrder);
+  recomputeItems();
 }
 
 function removeItem(id) {
   deletedIds.add(id);
   commentCache.delete(id);
-  state.items = state.items.filter(i => i.id !== id);
+  confirmedItems.delete(id);
+  pendingPatches.delete(id);
+  recomputeItems();
   if (state.itemId === id && $('drawer').open) {
     state.itemId = null;
     $('drawer').close();
@@ -120,32 +187,86 @@ function removeItem(id) {
   }
 }
 
-async function refresh() {
-  const data = await api('/api/bootstrap');
-  syncClock(data.server_time);
-  const known = new Map(state.items.map(i => [i.id, i]));
-  state.items = data.items.filter(i => !deletedIds.has(i.id)).map(i => {
+/** 전체 bootstrap 응답을 상태에 반영한다. fromSnapshot이면 시계는 맞추지 않는다. */
+function applyBootstrap(data, { fromSnapshot = false } = {}) {
+  if (!fromSnapshot) syncClock(data.server_time);
+  const known = new Map(confirmedItems);
+  const previousCounts = new Map(state.items.map(i => [i.id, i.comment_count]));
+  confirmedItems.clear();
+  for (const i of data.items) {
+    if (deletedIds.has(i.id)) continue;
     const local = known.get(i.id);
     const item = local && local.updated_at > i.updated_at ? local : i;
     // 댓글은 추가만 가능하므로 늦게 도착한 응답의 낮은 수로 되돌리지 않는다.
-    return { ...item, comment_count: Math.max(local?.comment_count || 0, i.comment_count || 0) };
-  });
+    confirmedItems.set(i.id, { ...item, comment_count: Math.max(local?.comment_count || 0, i.comment_count || 0) });
+  }
+  recomputeItems();
   for (const [id, entry] of commentCache.entries()) {
     const item = findItem(id);
-    if (!item || entry.failed || item.comment_count !== known.get(id)?.comment_count) commentCache.delete(id);
+    if (!item || entry.failed || item.comment_count !== previousCounts.get(id)) commentCache.delete(id);
   }
   if (!state.year || (state.selectedDate === state.currentDate && state.currentDate !== today())) goToday();
   state.currentDate = today();
   Object.assign(state, {
     members: data.members, devotional: data.devotional, calendar: data.calendar, settings: data.settings,
     syncMode: data.sync_mode || state.syncMode || 'sse',
+    rev: Number.isInteger(data.rev) ? data.rev : null,
+    dataDay: data.devotional?.date ?? null,
   });
   if (!me()) state.memberId = data.members[0]?.id ?? null;
-  if (state.itemId && !findItem(state.itemId)) removeItem(state.itemId);
+  if (state.itemId && !findItem(state.itemId) && !pendingDeletes.has(state.itemId)) removeItem(state.itemId);
   state.ready = true;
   render();
   syncDrawer();
   if (state.itemId && !commentCache.has(state.itemId)) loadComments(state.itemId);
+}
+
+/**
+ * 서버와 맞춘다. conditional이면 rev·날짜가 같을 때 서버가 changed:false만 돌려주고 다시 그리지 않는다.
+ * 요청 도중 로컬 쓰기가 있었으면 응답을 버리고 false를 돌려준다(호출한 쪽이 다시 요청).
+ */
+async function refresh({ conditional = false, timeout = 0 } = {}) {
+  const epoch = mutationEpoch;
+  const query = conditional && state.rev !== null && state.dataDay
+    ? `?rev=${encodeURIComponent(state.rev)}&day=${encodeURIComponent(state.dataDay)}` : '';
+  const data = await api(`/api/bootstrap${query}`, 'GET', undefined, { timeout });
+  if (epoch !== mutationEpoch) return false;
+  if (data.changed === false) {
+    syncClock(data.server_time);
+    return true;
+  }
+  applyBootstrap(data);
+  saveSnapshot(data);
+  return true;
+}
+
+// ---------- 스냅샷 (다음 실행 때 네트워크를 기다리지 않고 바로 그린다) ----------
+
+const SNAPSHOT_CACHE = 'jenfloxplan-snapshot-v1';
+const SNAPSHOT_KEY = '/__snapshot__/bootstrap';
+
+async function saveSnapshot(data) {
+  try {
+    if (typeof caches === 'undefined') return;
+    const cache = await caches.open(SNAPSHOT_CACHE);
+    await cache.put(SNAPSHOT_KEY, new Response(JSON.stringify({ v: 1, data }), {
+      headers: { 'Content-Type': 'application/json' },
+    }));
+  } catch { /* 저장 불가 환경은 조용히 건너뛴다 */ }
+}
+
+async function loadSnapshot() {
+  try {
+    if (typeof caches === 'undefined') return null;
+    const response = await (await caches.open(SNAPSHOT_CACHE)).match(SNAPSHOT_KEY);
+    if (!response) return null;
+    const saved = await response.json();
+    const data = saved?.v === 1 ? saved.data : null;
+    return data && Array.isArray(data.items) && Array.isArray(data.members) && data.devotional && data.calendar
+      && data.settings ? data : null;
+  } catch {
+    return null;
+  }
 }
 
 async function refreshDevotional() {
@@ -305,11 +426,16 @@ function boardView(list) {
   const head = `${viewHead('팀 일정 보드', `<div class="filters"><span class="meta">전체 ${list.length}개 일정</span>${filterControls()}${layout}</div>`)}${categoryLegend('view-legend')}`;
   if (state.layout === 'list') {
     const ordered = [...list.filter(isOpen), ...list.filter(i => !isOpen(i))];
-    return `${head}<div class="list">${ordered.map(listRow).join('') || '<p class="empty">일정이 없습니다</p>'}</div>`;
+    const limit = state.listLimit || PAGE;
+    const more = ordered.length > limit ? `<button class="lane-add" data-more-list="1">더보기 · ${ordered.length - limit}개 남음</button>` : '';
+    return `${head}<div class="list">${ordered.slice(0, limit).map(listRow).join('') || '<p class="empty">일정이 없습니다</p>'}${more}</div>`;
   }
   return `${head}<div class="board">${Object.entries(statuses).map(([id, label]) => {
     const group = list.filter(i => i.status === id);
-    return `<section class="lane ${id}"><h3 class="lane-title"><span class="status-pill"><i class="dot"></i>${label}</span><span class="count">${group.length}</span><button class="iconbtn" data-new-status="${id}" aria-label="${label} 일정 추가">${icon('plus')}</button></h3>${group.map(task).join('')}<button class="lane-add" data-new-status="${id}" data-slot="foot">${icon('plus')}새 일정</button></section>`;
+    // 대용량에서 DOM이 멈추지 않게 레인마다 처음 50건만 그린다.
+    const limit = state.laneLimit[id] || PAGE;
+    const more = group.length > limit ? `<button class="lane-add" data-more-lane="${id}">더보기 · ${group.length - limit}개 남음</button>` : '';
+    return `<section class="lane ${id}"><h3 class="lane-title"><span class="status-pill"><i class="dot"></i>${label}</span><span class="count">${group.length}</span><button class="iconbtn" data-new-status="${id}" aria-label="${label} 일정 추가">${icon('plus')}</button></h3>${group.slice(0, limit).map(task).join('')}${more}<button class="lane-add" data-new-status="${id}" data-slot="foot">${icon('plus')}새 일정</button></section>`;
   }).join('')}</div>`;
 }
 
@@ -498,11 +624,15 @@ function renderReadingPeople() {
 async function checkin(date, note = '') {
   const person = me();
   if (!person) return false;
+  const buttons = [$('checkButton'), $('alarm').querySelector('[data-action=amen]')].filter(Boolean);
+  for (const button of buttons) { button.disabled = true; button.textContent = '저장 중…'; }
   const saved = await attempt(() => api('/api/devotional/checkin', 'POST', { member_id: person.id, target_date: date, note }));
-  if (!saved) return false;
+  if (!saved) { renderHero(); renderReadingPeople(); return false; }
   engine.clearSnooze();
   notify(`${person.name}님의 말씀 확인을 기록했어요.`);
   await attempt(refreshDevotional);
+  renderHero();
+  renderReadingPeople();
   return true;
 }
 
@@ -653,16 +783,42 @@ function fieldPatch(key, value, item) {
   return { [key]: value };
 }
 
-async function patchItem(id, patch, message) {
-  const result = await attempt(() => api(`/api/items/${id}`, 'PATCH', patch));
-  if (result) {
-    upsertItem(result.item);
-    render();
-    if (message) notify(message);
-  }
+function itemsUpdated() {
+  render();
   syncDrawer();
   engine.checkItems();
-  return result;
+}
+
+/**
+ * 변경을 즉시 화면에 겹쳐 보여 주고, 같은 일정의 변경은 순서대로 하나씩 보낸다.
+ * 실패하면 그 변경만 빼고 다시 계산한다(롤백). request를 주면 PATCH 대신 그 요청을 보낸다.
+ */
+function patchItem(id, patch, message, request) {
+  const entry = { seq: ++patchSeq, patch };
+  pendingPatches.set(id, [...(pendingPatches.get(id) || []), entry]);
+  recomputeItems();
+  itemsUpdated();
+  const send = request || (() => api(`/api/items/${id}`, 'PATCH', patch));
+  const run = (patchQueues.get(id) || Promise.resolve()).then(async () => {
+    let result;
+    try {
+      result = await send();
+      upsertItem(result.item);
+      if (message) notify(message);
+    } catch (error) {
+      notify(error.message, 5000);
+      result = undefined;
+    }
+    const left = (pendingPatches.get(id) || []).filter(e => e !== entry);
+    if (left.length) pendingPatches.set(id, left); else pendingPatches.delete(id);
+    recomputeItems();
+    itemsUpdated();
+    return result;
+  });
+  const tail = run.then(() => {}, () => {});
+  patchQueues.set(id, tail);
+  tail.then(() => { if (patchQueues.get(id) === tail) patchQueues.delete(id); });
+  return run;
 }
 
 async function saveField(field) {
@@ -728,7 +884,7 @@ function loadComments(id) {
     const item = findItem(id);
     if (!item || commentCache.get(id) !== entry) return;
     entry.comments = comments;
-    item.comment_count = comments.length;
+    setCommentCount(id, comments.length);
     if (state.itemId === id && $('drawer').open) {
       state.comments = comments;
       renderComments();
@@ -750,7 +906,7 @@ function addComment(comment) {
   if (deletedIds.has(id) || seenComments.has(comment.id)) return;
   seenComments.add(comment.id);
   const item = findItem(id);
-  if (item) item.comment_count = (item.comment_count || 0) + 1;
+  if (item) setCommentCount(id, (item.comment_count || 0) + 1);
   commentCache.delete(id);
   const drawerOpen = id === state.itemId && $('drawer').open;
   const visibleInFeed = state.view === 'calendar' && item?.due_date === state.selectedDate;
@@ -763,7 +919,28 @@ function addComment(comment) {
 function renderComments() {
   if (!$('commentList')) return;
   $('commentCount').textContent = state.comments.length || '';
-  $('commentList').innerHTML = state.comments.map(c => `<div class="comment">${avatar(c.member_name ? c : null)}<div><strong>${esc(c.member_name ?? '알 수 없음')}</strong><time>${shortDate(c.created_at.slice(0, 10))} ${esc(c.created_at.slice(11, 16))}</time><p>${esc(c.body)}</p></div></div>`).join('') || '<p class="small muted">첫 댓글을 남겨 주세요.</p>';
+  const sent = state.comments.map(c => `<div class="comment">${avatar(c.member_name ? c : null)}<div><strong>${esc(c.member_name ?? '알 수 없음')}</strong><time>${shortDate(c.created_at.slice(0, 10))} ${esc(c.created_at.slice(11, 16))}</time><p>${esc(c.body)}</p></div></div>`).join('');
+  const sending = (sendingComments.get(state.itemId) || []).map(e => `<div class="comment ${e.failed ? 'failed' : 'sending'}" style="opacity:${e.failed ? 1 : 0.6}">${avatar(e.author)}<div><strong>${esc(e.author?.name ?? '나')}</strong><time>${e.failed ? '전송 실패' : '전송 중…'}</time><p>${esc(e.body)}</p>${e.failed ? `<button class="link" type="button" data-resend-comment="${e.key}">다시 보내기</button>` : ''}</div></div>`).join('');
+  $('commentList').innerHTML = (sent + sending) || '<p class="small muted">첫 댓글을 남겨 주세요.</p>';
+}
+
+/** 댓글을 즉시 '전송 중…'으로 보여 주고, 실패하면 본문과 다시 보내기 버튼을 남긴다. */
+async function sendComment(itemId, entry) {
+  const list = sendingComments.get(itemId) || [];
+  if (!list.includes(entry)) list.push(entry);
+  sendingComments.set(itemId, list);
+  entry.failed = false;
+  renderComments();
+  try {
+    const result = await api(`/api/items/${itemId}/comments`, 'POST', { member_id: entry.author?.id ?? state.memberId, body: entry.body });
+    const rest = (sendingComments.get(itemId) || []).filter(e => e !== entry);
+    if (rest.length) sendingComments.set(itemId, rest); else sendingComments.delete(itemId);
+    addComment(result.comment);
+  } catch (error) {
+    entry.failed = true;
+    notify(error.message, 5000);
+  }
+  renderComments();
 }
 
 let disarmTimer;
@@ -777,11 +954,25 @@ async function deleteItem(button) {
   }
   clearTimeout(disarmTimer);
   const id = state.itemId;
-  const result = await attempt(() => api(`/api/items/${id}`, 'DELETE'));
-  if (!result) return;
-  removeItem(id);
+  if (pendingDeletes.has(id)) return;
+  // 바로 숨기고, 서버가 거절하면 되살린다.
+  pendingDeletes.add(id);
+  recomputeItems();
+  $('drawer').close();
   render();
   engine.checkItems();
+  try {
+    await api(`/api/items/${id}`, 'DELETE');
+    removeItem(id);
+  } catch (error) {
+    if (error.status === 404) removeItem(id);
+    else notify(error.message, 5000);
+  } finally {
+    pendingDeletes.delete(id);
+    recomputeItems();
+    render();
+    engine.checkItems();
+  }
 }
 
 // ---------- 일정 알람 배너 ----------
@@ -793,6 +984,11 @@ function renderBanners(items) {
 }
 
 async function ackAlarm(id) {
+  if (confirmedItems.has(id)) {
+    patchItem(id, { alarm_fired: true }, undefined, () => api(`/api/alarms/${id}/ack`, 'POST'));
+    return;
+  }
+  // 화면 목록에 아직 없는(서버가 알려 준) 알람
   const result = await attempt(() => api(`/api/alarms/${id}/ack`, 'POST'));
   if (!result) return;
   upsertItem(result.item);
@@ -836,27 +1032,60 @@ function setOnline(online) {
 let source;
 let lastSignal = 0;
 let pollTimer;
+let polling = false; // 탭당 동시 폴링은 최대 1개
+let pollFailures = 0;
+let syncStarted = false;
+let lastActivity = Date.now();
+const IDLE_AFTER = 60000;
 
+function pollDelay() {
+  if (pollFailures) return Math.min(60000, 5000 * 2 ** pollFailures); // 실패 시 지수 백오프
+  return Date.now() - lastActivity > IDLE_AFTER ? 15000 : 5000; // 유휴 시 완화
+}
+
+function schedulePoll(delay = pollDelay()) {
+  clearTimeout(pollTimer);
+  if (state.syncMode === 'poll') pollTimer = setTimeout(pollTick, delay);
+}
+
+/** 이전 요청이 끝난 뒤에만 다음 요청을 예약한다(setInterval 중첩 방지). */
 async function pollTick() {
-  if (document.hidden) return;
-  if (document.activeElement?.matches?.('input, textarea, select')) return;
+  clearTimeout(pollTimer);
+  if (!syncStarted || polling || state.syncMode !== 'poll') return;
+  if (document.hidden) return; // 탭으로 돌아오면 visibilitychange에서 바로 다시 시작한다.
+  if (document.activeElement?.matches?.('input, textarea, select')) { schedulePoll(); return; }
+  polling = true;
+  let stale = false;
   try {
-    await refresh();
+    stale = !(await refresh({ conditional: true, timeout: 8000 }));
+    pollFailures = 0;
     setOnline(true);
   } catch {
+    pollFailures++;
     setOnline(false);
+  } finally {
+    polling = false;
   }
+  // 요청 도중 로컬 쓰기가 있어 응답을 버렸다면 곧바로 다시 받는다.
+  schedulePoll(stale ? 300 : pollDelay());
 }
 
 function startPolling() {
   source?.close();
   source = null;
   setOnline(true);
-  clearInterval(pollTimer);
-  pollTimer = setInterval(pollTick, 5000);
+  schedulePoll();
 }
 
+function noteActivity() {
+  const wasIdle = Date.now() - lastActivity > IDLE_AFTER;
+  lastActivity = Date.now();
+  if (wasIdle && state.ready) pollTick();
+}
+for (const name of ['pointerdown', 'keydown']) document.addEventListener(name, noteActivity, { passive: true, capture: true });
+
 function connect() {
+  syncStarted = true;
   if (state.syncMode === 'poll') {
     startPolling();
     return;
@@ -981,6 +1210,12 @@ document.addEventListener('click', event => {
     if (d.slot === 'calendar') { selectDate(item.due_date); renderView(); }
     openDrawer(id);
   } else if (d.retryComments) loadComments(Number(d.retryComments));
+  else if (d.moreLane) { state.laneLimit[d.moreLane] = (state.laneLimit[d.moreLane] || PAGE) + PAGE; renderView(); }
+  else if (d.moreList) { state.listLimit = (state.listLimit || PAGE) + PAGE; renderView(); }
+  else if (d.resendComment) {
+    const entry = (sendingComments.get(state.itemId) || []).find(e => String(e.key) === d.resendComment);
+    if (entry) sendComment(state.itemId, entry);
+  }
   else if (d.day) openReading({ day: Number(d.day) });
   else if (d.newStatus || d.newDate) openEntry(d.newStatus, d.newDate);
   else if (d.layout) { state.layout = d.layout; store.set('selahplan_layout', d.layout); renderView(); }
@@ -1023,20 +1258,17 @@ document.addEventListener('change', event => {
 
 const forms = {
   async commentForm(form, data) {
-    if (!data.body.trim()) return;
-    const result = await attempt(() => api(`/api/items/${state.itemId}/comments`, 'POST', { member_id: state.memberId, body: data.body }));
-    if (!result) return;
-    addComment(result.comment);
-    if (form.isConnected && $('drawer').open && state.itemId === result.comment.item_id && form.elements.body.value === data.body) {
-      form.reset();
-      form.elements.body.focus();
-    }
+    if (!data.body.trim() || !state.itemId) return;
+    form.reset();
+    form.elements.body.focus();
+    sendComment(state.itemId, { key: ++patchSeq, body: data.body, author: me(), failed: false });
   },
   async checklistForm(form, data) {
     const item = findItem(state.itemId);
     if (!data.text.trim() || !item) return;
-    const saved = await patchItem(item.id, { checklist: [...item.checklist, { text: data.text, done: false }] });
-    if (saved) { form.reset(); form.elements.text.focus(); }
+    patchItem(item.id, { checklist: [...item.checklist, { text: data.text, done: false }] });
+    form.reset();
+    form.elements.text.focus();
   },
   async entryForm(form, { alarm, ...data }) {
     const body = { ...data, ...alarmPatch(alarm, data), assignee_id: data.assignee_id ? Number(data.assignee_id) : null, created_by: state.memberId };
@@ -1080,7 +1312,14 @@ document.addEventListener('submit', async event => {
   event.preventDefault();
   if (form.dataset.busy) return; // 두 번 눌러 중복 저장되는 것을 막는다.
   form.dataset.busy = '1';
-  try { await forms[form.id](form, Object.fromEntries(new FormData(form))); } finally { delete form.dataset.busy; }
+  // 서버 응답으로 확정하는 폼은 제출 버튼에 바로 '저장 중…'을 보여 준다.
+  const submit = ['entryForm', 'memberForm', 'settingsForm'].includes(form.id) && form.querySelector('.actions .btn.primary');
+  const label = submit && submit.innerHTML;
+  if (submit) { submit.disabled = true; submit.textContent = '저장 중…'; }
+  try { await forms[form.id](form, Object.fromEntries(new FormData(form))); } finally {
+    delete form.dataset.busy;
+    if (submit && submit.isConnected) { submit.disabled = false; submit.innerHTML = label; }
+  }
 });
 
 $('search').addEventListener('input', event => {
@@ -1123,13 +1362,24 @@ if ('serviceWorker' in navigator) {
 }
 
 (async function start() {
-  while (!state.ready) {
-    try { await refresh(); } catch (error) {
-      $('view').innerHTML = `<p class="loading" role="status">${esc(error.message)} 3초 뒤 다시 시도합니다.</p>`;
+  // 1) 지난번 스냅샷이 있으면 네트워크를 기다리지 않고 바로 그린다.
+  const snapshot = await loadSnapshot();
+  if (snapshot && !state.ready) {
+    try { applyBootstrap(snapshot, { fromSnapshot: true }); } catch {
+      confirmedItems.clear();
+      Object.assign(state, { ready: false, rev: null, dataDay: null });
+    }
+  }
+  // 2) 네트워크로 검증한다. 스냅샷과 같으면 서버는 changed:false만 돌려준다.
+  let validated = false;
+  while (!validated) {
+    try { validated = await refresh({ conditional: state.ready }); } catch (error) {
+      if (!state.ready) $('view').innerHTML = `<p class="loading" role="status">${esc(error.message)} 3초 뒤 다시 시도합니다.</p>`;
       setOnline(false);
       await new Promise(done => setTimeout(done, 3000));
     }
   }
+  // 3) 검증이 끝난 뒤에만 실시간 연결과 알람을 시작한다(오래된 스냅샷으로 알람이 울리지 않게).
   connect();
   engine.start();
   const params = new URLSearchParams(location.search);
