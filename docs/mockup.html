@@ -1,273 +1,452 @@
 <!doctype html>
 <html lang="ko">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>JenfloxPlan · Notion 스타일 디자인 목업</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JenfloxPlan · 월간 캘린더</title>
 <style>
-:root {
-  color-scheme: light;
-  --canvas: #FFFFFF;
-  --surface: #FFFFFF;
-  --sidebar: #F7F7F5;
-  --sidebar-hover: rgba(55, 53, 47, 0.055);
-  --sidebar-active: rgba(55, 53, 47, 0.085);
-  --callout: #F7F6F3;
-  --subtle-bg: #FBFBFA;
-  --line: #E9E9E7;
-  --line-soft: rgba(55, 53, 47, 0.09);
-  --line-strong: rgba(55, 53, 47, 0.16);
-  --ink: #37352F;
-  --ink-secondary: #5F5E5B;
-  --muted: #787774;
-  --faint: #9B9A97;
-  --brand: #2383E2;
-  --brand-hover: #1B72C9;
-  --brand-tint: #EBF5FE;
-  --green: #0F7B6C;
-  --red: #EB5757;
-  --upload: #C14C8A; --upload-tint: #F5E0E9; --upload-text: #69314C;
-  --dev: #2383E2; --dev-tint: #D3E5EF; --dev-text: #183347;
-  --assignment: #0F7B6C; --assignment-tint: #DBEDDB; --assignment-text: #1C3829;
-  --proposal: #CB912F; --proposal-tint: #FDECC8; --proposal-text: #402C1B;
-  --cutoff: #E03E3E; --cutoff-tint: #FFE2DD; --cutoff-text: #B9382C;
-  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
-  --radius-sm: 4px; --radius: 6px; --radius-lg: 8px;
-  --shadow-card: 0 1px 2px rgba(15, 15, 15, 0.06), 0 0 0 1px rgba(55, 53, 47, 0.08);
-  font: 14px/1.5 var(--sans);
-  color: var(--ink);
-  background: var(--canvas);
-  font-variant-numeric: tabular-nums;
-  -webkit-font-smoothing: antialiased;
+:root{--paper:#fff;--ink:#111;--hair:#e4e4e4;--meta:#666;--wash:#f6f6f6;--pad:clamp(16px,2.5vw,48px);color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;letter-spacing:-.025em;font-variant-numeric:tabular-nums}
+button,input,select,textarea{font:inherit;color:inherit;letter-spacing:inherit;border:0;background:none;min-width:0}
+button{padding:0;cursor:pointer;white-space:nowrap;display:inline-flex;gap:6px;align-items:center;justify-content:center;min-height:32px}
+button:hover{background:#f4f4f4}button:focus-visible,input:focus-visible{outline:2px solid #111;outline-offset:2px;z-index:5}
+svg{width:17px;height:17px;flex:none;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+header,main,dialog{background:var(--paper)}
+header,.row,nav,.strip,.tools,.legend,.meta,.line{display:flex;align-items:center;gap:12px}
+header{padding:0 var(--pad);min-height:64px;border-bottom:1px solid #111}
+.logo{font-size:19px;letter-spacing:-.055em;gap:8px;font-weight:750}
+.logo svg,.mini{width:36px;height:36px;border:1px solid var(--hair);border-radius:9px}
+.mini{width:22px;height:22px;border-radius:5px}
+nav{align-self:stretch;gap:24px;margin-left:2.2vw}
+nav button{height:100%;color:var(--meta);font-weight:550;position:relative}
+nav [aria-current]{color:#111;font-weight:750}
+nav [aria-current]:after{content:"";position:absolute;bottom:-1px;inset-inline:0;height:3px;background:#111}
+.push{margin-left:auto}
+small,.meta,.sync{font-size:12px;color:var(--meta)}
+.sync:before,.dot{content:"";display:inline-block;width:6px;height:6px;background:var(--c,#111);border-radius:50%;margin-right:6px;vertical-align:2px}
+.avatar{display:inline-grid;place-items:center;border-radius:50%;font-size:12px;font-weight:650;width:28px;height:28px;border:1px solid white;background:#eee;color:#222}
+.stack .avatar{margin-left:-6px;width:24px;height:24px;font-size:11px}
+.stack .avatar:nth-child(2){background:#ccc}
+.primary,.outline,.square{border-radius:7px;min-height:34px;padding:0 13px;font-size:13px;font-weight:600}
+.primary,.primary:hover,.active{background:#111;color:white}
+.primary:hover{background:#333}
+.outline{border:1px solid #ccc}
+.square{padding:0;width:34px}
+main{padding:18px var(--pad) 24px}
+.strip{border:1px solid #111;border-radius:10px;padding:10px 14px;font-size:13px;gap:14px}
+.verse{flex:1;justify-content:start;overflow:hidden;gap:10px}
+.clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.strip .primary{min-height:30px}
+.alarm{border-left:1px solid var(--hair);padding-left:14px}
+.pill{border:1px solid #ccc;border-radius:24px;padding:0 12px;font-size:12px}
+.split{display:grid;grid-template-columns:minmax(0,1fr) clamp(300px,26vw,410px);gap:26px;margin-top:20px}
+section,aside,.row>*{min-width:0}
+h1,h2,h3,p{margin:0}
+h1{font-size:29px;letter-spacing:-.055em;line-height:1.25}
+h2{font-size:21px;letter-spacing:-.04em}
+h3{font-size:15px}
+.tools{min-height:48px;margin-bottom:12px;gap:5px}
+.tools h1{margin-right:10px}
+.month{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-top:1px solid #111;border-left:1px solid var(--hair)}
+.week,.cell{border-bottom:1px solid var(--hair);border-right:1px solid var(--hair)}
+.week{text-align:center;font-size:12px;line-height:32px;color:#555;font-weight:600}
+.cell{position:relative;min-height:clamp(112px,8.9vw,150px);padding:5px;display:flex;flex-direction:column;gap:3px}
+.cell:hover{background:#fafafa}
+.pick{box-shadow:inset 0 0 0 2px #111}
+.date{min-height:26px;align-self:start;width:26px;border-radius:50%;font-weight:550;font-size:13px}
+.date:after{content:"";position:absolute;inset:0}
+.out{color:#999}
+.today{background:#111!important;color:white}
+.bar{position:relative;justify-content:start;display:block;width:100%;min-height:21px;text-align:left;border-left:2.5px solid var(--c);padding:1px 5px;background:var(--t);border-radius:4px;font-size:12px;font-weight:550}
+.bar:hover{filter:brightness(.96);background:var(--t)}
+.legend{flex-wrap:wrap;gap:4px 18px;margin-top:10px}
+.legend button{font-size:12px;color:#555;gap:0}
+.legend [aria-pressed=true]{text-decoration:underline;color:black;font-weight:bold}
+aside{border-left:1px solid var(--hair);padding-left:24px}
+aside .tools{gap:9px}
+.badge{border:1px solid #222;border-radius:5px;font-size:11px;padding:1px 6px}
+.line{justify-content:space-between;font-size:13px;font-weight:650;padding:8px 0;border-block:1px solid #111}
+.feed{display:block;text-align:left;width:100%;white-space:normal;padding:18px 0;border-bottom:1px solid var(--hair)}
+.meta{gap:6px}
+.meta b{font-size:13px;color:#111}
+.meta .dot{margin:0}
+.feed h3{margin:7px 0 5px;font-size:16px}
+.feed .avatar{width:21px;height:21px;font-size:10px}
+.comment{margin-top:12px;background:var(--wash);border-radius:7px;padding:10px 12px;font-size:13px;overflow-wrap:anywhere}
+.comment p{margin-top:4px}
+.add{margin-top:18px;width:100%;min-height:40px;border-color:#222}
+dialog{width:min(440px,96%);max-width:100%;padding:24px;border:1px solid #111;border-radius:14px;color:#111}
+dialog::backdrop{background:#1113}
+dialog.drawer{margin:0 0 0 auto;max-height:100%;height:100%;border-radius:0;border-width:0 0 0 1px}
+dialog .row{margin-bottom:16px}
+dialog p,dialog label{display:block;margin:12px 0}
+input:not([type=checkbox]),textarea,select{display:block;width:100%;padding:9px;border:1px solid #ccc;border-radius:6px;margin:6px 0}
+.lanes,.days{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+.days{grid-template-columns:repeat(7,minmax(0,1fr))}
+.days button,.lane{display:block;text-align:left;border:1px solid #ddd;border-radius:8px;padding:14px;white-space:normal}
+.days strong{display:block;margin:6px 0}
+.empty{padding:28px 0;color:#666;font-size:13px}
+@media(max-width:1100px){.user{margin-left:auto}.sync,nav svg,.wide{display:none}nav{gap:18px;margin-left:10px}.split{gap:18px}aside{padding-left:16px}}
+@media(max-width:959px){
+header{flex-wrap:wrap;gap:0 12px;padding-top:10px}nav{order:5;width:100%;margin:6px 0 0;gap:24px;height:42px}nav svg{display:inline}
+.split{grid-template-columns:minmax(0,1fr);gap:12px}aside{padding:0;border:0;border-top:1px solid #111;padding-top:8px}
+.cell{min-height:96px}.bar{font-size:11px;min-height:18px}.legend{margin-top:6px}.days{grid-template-columns:repeat(5,1fr)}.lanes{grid-template-columns:repeat(2,1fr)}
+.strip{display:grid;grid-template-columns:1fr auto auto;gap:4px 10px;padding:8px 12px}.verse{grid-column:1/-1}.alarm{grid-column:1;grid-row:2;justify-self:start;padding:0;border:0}.stack{justify-self:end}.pill{display:none}.tools .pill{display:inline-flex}
 }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--canvas); color: var(--ink); }
-h1, h2, h3, p, blockquote { margin: 0; }
-button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; padding: 0; }
-svg.ico { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
-.flex { display: flex; align-items: center; gap: 6px; }
-.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c, var(--brand)); flex: none; }
-.avatar { width: 22px; height: 22px; display: inline-grid; place-items: center; border-radius: 50%; font-size: 10.5px; font-weight: 600; flex: none; color: var(--av-ink); background: var(--av-bg); }
-.stack { display: inline-flex; padding-left: 4px; }
-.stack .avatar { margin-left: -4px; border: 1.5px solid var(--callout); }
-.upload { --c: var(--upload); --t: var(--upload-tint); --fg: var(--upload-text); }
-.dev { --c: var(--dev); --t: var(--dev-tint); --fg: var(--dev-text); }
-.assignment { --c: var(--assignment); --t: var(--assignment-tint); --fg: var(--assignment-text); }
-.proposal { --c: var(--proposal); --t: var(--proposal-tint); --fg: var(--proposal-text); }
-.cutoff { --c: var(--cutoff); --t: var(--cutoff-tint); --fg: var(--cutoff-text); }
-.todo { --st-bg: #E3E2E0; --st-fg: #37352F; --st-dot: #787774; }
-.in_progress { --st-bg: #D3E5EF; --st-fg: #183347; --st-dot: #2383E2; }
-.review { --st-bg: #FDECC8; --st-fg: #402C1B; --st-dot: #CB912F; }
-.done { --st-bg: #DBEDDB; --st-fg: #1C3829; --st-dot: #0F7B6C; }
-
-.shell { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: 760px; }
-.sidebar { background: var(--sidebar); border-right: 1px solid var(--line); padding: 12px 10px 14px; display: flex; flex-direction: column; gap: 14px; }
-.brand { display: flex; align-items: center; gap: 9px; padding: 6px 8px; }
-.brandmark {
-  width: 36px;
-  height: 36px;
-  border: 1px solid #E5E5E3;
-  border-radius: 9px;
-  background: #FFFFFF;
-  display: grid;
-  place-items: center;
-  flex: none;
+@media(min-width:960px){.tools .pill{display:none}}
+@media(max-width:600px){
+:root{--pad:12px}header{gap:0 6px}.logo{font-size:16px;gap:5px}.logo svg{width:22px;height:22px;border-radius:5px}nav{justify-content:space-between;gap:0}nav button{font-size:13px}nav svg,.memberText,.verse b,.filterText,.stack small{display:none}
+main{padding-top:12px}.strip{font-size:12px;gap:2px 6px}.strip .primary,.primary,.outline{padding:0 9px;font-size:12px}.split{margin-top:10px}
+.tools{flex-wrap:wrap;gap:2px;margin-bottom:6px}.tools h1{font-size:22px;margin:0}.strip .pill{display:inline-flex;grid-row:2;grid-column:1;justify-self:start;margin-left:64px;padding:0 6px;font-size:11px}.strip .pill svg{display:none}.tools .pill{display:none}.square{width:29px}.cell{padding:3px 2px;gap:2px;min-height:80px}.bar{font-size:10px;padding:1px 2px}.date{width:22px;min-height:22px;font-size:12px}.week{line-height:26px}.legend{gap:0 10px}.legend button{font-size:11px;min-height:26px}.lanes{grid-template-columns:1fr}.days{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.days button{padding:8px;font-size:12px}
 }
-.brandmark svg { width: 24px; height: 24px; }
-.crumb .brandmark { width: 22px; height: 22px; border-radius: 6px; }
-.crumb .brandmark svg { width: 15px; height: 15px; }
-.brand strong { display: block; font-size: 15px; font-weight: 600; letter-spacing: -0.015em; line-height: 1.2; }
-.online { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); margin-top: 2px; }
-.online .dot { width: 6px; height: 6px; background: var(--green); }
-.memberbox { display: flex; align-items: center; gap: 8px; background: rgba(55,53,47,0.035); border-radius: 6px; padding: 6px 8px; }
-.memberbox small { display: block; font-size: 10px; color: var(--faint); line-height: 1.2; }
-.memberbox strong { font-size: 13px; font-weight: 500; }
-.sidelabel { font-size: 11px; font-weight: 600; color: var(--faint); padding: 4px 8px; }
-.nav { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; min-height: 30px; border-radius: 6px; font-size: 13.5px; color: var(--ink-secondary); text-align: left; }
-.nav:hover { background: var(--sidebar-hover); color: var(--ink); }
-.nav.active { background: var(--sidebar-active); color: var(--ink); font-weight: 600; }
-.nav .count { margin-left: auto; font-size: 11.5px; color: var(--faint); }
-.side-foot { margin-top: auto; padding: 10px 8px 0; border-top: 1px solid var(--line); color: var(--faint); font-size: 11.5px; display: flex; align-items: center; gap: 6px; }
-
-.work { min-width: 0; background: var(--canvas); }
-.topbar { min-height: 45px; padding: 6px 18px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 6px; }
-.crumb { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-.crumb strong { font-weight: 500; color: var(--ink); }
-.search { height: 28px; max-width: 175px; flex: 1; margin-left: auto; background: var(--sidebar); border-radius: 6px; padding: 0 8px; display: flex; align-items: center; gap: 6px; color: var(--faint); font-size: 12.5px; }
-.search kbd { margin-left: auto; font: 10.5px/1.3 var(--sans); padding: 0 4px; border: 1px solid var(--line); border-radius: 3px; background: #fff; color: var(--faint); }
-.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--ink-secondary); padding: 4px 8px; border-radius: 6px; white-space: nowrap; }
-.pill:hover { background: var(--sidebar-hover); }
-.pill .dot { width: 6px; height: 6px; background: var(--green); }
-.btn { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 6px; font-size: 12.5px; font-weight: 500; background: #fff; white-space: nowrap; }
-.btn.ghost { border-color: transparent; background: transparent; color: var(--ink-secondary); }
-.btn.ghost:hover { background: var(--sidebar-hover); color: var(--ink); }
-.btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
-.btn.primary:hover { background: var(--brand-hover); }
-
-main { max-width: 1240px; margin: 0 auto; padding: 24px clamp(18px, 3vw, 44px) 40px; }
-.pagehead { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-.pagetitle { display: flex; align-items: center; gap: 10px; }
-.page-emoji { width: 32px; height: 32px; border-radius: 8px; background: var(--sidebar); border: 1px solid var(--line); display: grid; place-items: center; }
-.pagehead h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; }
-.date { font-size: 12.5px; color: var(--muted); }
-
-.callout { display: flex; align-items: flex-start; gap: 14px; background: var(--callout); border: 1px solid var(--line); border-radius: 8px; padding: 15px 18px; }
-.callout-icon { width: 32px; height: 32px; border-radius: 6px; background: #fff; border: 1px solid var(--line); display: grid; place-items: center; flex: none; }
-.callout-body { flex: 1; min-width: 0; }
-.callout-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
-.callout-top strong { color: var(--ink); font-weight: 600; }
-.verse { font-size: 16px; font-weight: 600; line-height: 1.55; letter-spacing: -0.015em; margin: 7px 0 4px; word-break: keep-all; }
-.prompt { font-size: 12.5px; color: var(--muted); }
-.callout-foot { margin-top: 11px; padding-top: 9px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
-
-.deadlines { margin: 18px 0 20px; }
-.subhead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-.subhead h2 { font-size: 13px; font-weight: 600; color: var(--muted); display: flex; align-items: center; gap: 6px; }
-.cuts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.cut-card { background: #fff; border-radius: 8px; box-shadow: var(--shadow-card); padding: 10px 12px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; text-align: left; }
-.cut-card strong { font-size: 13px; font-weight: 500; }
-.cut-meta { grid-column: 2; font-size: 11.5px; color: var(--muted); }
-.dd { font-size: 11px; font-weight: 600; color: var(--cutoff-text); background: var(--cutoff-tint); padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
-
-.tabs { display: flex; align-items: center; border-bottom: 1px solid var(--line); gap: 4px; margin-bottom: 14px; }
-.tab { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px 9px; font-size: 13px; font-weight: 500; color: var(--muted); }
-.tab.active { color: var(--ink); font-weight: 600; }
-.tab.active:after { content: ""; position: absolute; bottom: -1px; left: 6px; right: 6px; height: 2px; background: var(--ink); border-radius: 2px; }
-
-.viewhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-.viewhead h2 { font-size: 15px; font-weight: 600; }
-.viewhead .meta { font-size: 12px; color: var(--faint); }
-
-.board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; align-items: start; }
-.lane { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.lane-title { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
-.status-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 500; background: var(--st-bg); color: var(--st-fg); }
-.status-pill .dot { width: 6px; height: 6px; background: var(--st-dot); }
-.lane-title .count { font-size: 12px; color: var(--faint); }
-.task { display: block; width: 100%; background: #fff; border-radius: 8px; box-shadow: var(--shadow-card); padding: 10px 12px; text-align: left; }
-.tag { display: inline-flex; align-items: center; gap: 4px; color: var(--fg); background: var(--t); border-radius: 4px; padding: 1px 6px; font-weight: 500; font-size: 11px; }
-.task strong { display: block; font-size: 13.5px; font-weight: 500; margin: 7px 0 2px; line-height: 1.4; }
-.task .project { display: block; color: var(--muted); font-size: 12px; }
-.task-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: 11.5px; }
-.task.done strong { text-decoration: line-through; color: var(--faint); }
-.lane-add { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 6px; font-size: 12.5px; color: var(--faint); }
-
-@media (max-width: 1020px) {
-  .shell { grid-template-columns: minmax(0, 1fr); }
-  .sidebar { display: none; }
-  .board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (max-width: 620px) {
-  .cuts { grid-template-columns: 1fr; }
-}
-</style>
-</head>
+@media(max-width:380px){.stack .avatar{width:19px;height:19px}.strip{padding:6px}.strip .pill{font-size:10px}.strip .primary svg{display:none}.strip .primary{padding:0 6px}}
+@media(max-width:340px){.stack{display:none}.strip{grid-template-columns:1fr auto}.memberText+svg{display:none}}
+</style></head>
 <body>
-<div class="shell">
-  <aside class="sidebar">
-    <div class="brand">
-      <span class="brandmark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 4.5Q7 3 12 6Q17 3 22 4.5V19Q17 17.5 12 20.5Q7 17.5 2 19ZM12 6V20.5" fill="none" stroke="#111111" stroke-width="1.8" stroke-linejoin="round"/></svg></span>
-      <div><strong>JenfloxPlan</strong><span class="online"><i class="dot"></i>실시간 동기화</span></div>
-    </div>
-    <div class="memberbox">
-      <span class="avatar" style="--av-bg:#DBEDDB;--av-ink:#1C3829">리</span>
-      <div><small>현재 팀원</small><strong>리더</strong></div>
-    </div>
-    <div>
-      <div class="sidelabel">워크스페이스</div>
-      <button class="nav active">대시보드 · 보드</button>
-      <button class="nav">월간 캘린더</button>
-      <button class="nav">프로젝트 커트라인</button>
-      <button class="nav">잠언 31일</button>
-    </div>
-    <div>
-      <div class="sidelabel">카테고리</div>
-      <button class="nav upload"><i class="dot"></i>업로드 일정<span class="count">2</span></button>
-      <button class="nav dev"><i class="dot"></i>개발할 프로그램<span class="count">1</span></button>
-      <button class="nav assignment"><i class="dot"></i>과제<span class="count">1</span></button>
-      <button class="nav proposal"><i class="dot"></i>기획안 일정<span class="count">2</span></button>
-      <button class="nav cutoff"><i class="dot"></i>프로젝트 커트라인<span class="count">4</span></button>
-    </div>
-    <div class="side-foot">Asia/Seoul · 매일 07:00</div>
-  </aside>
-  <div class="work">
-    <header class="topbar">
-      <div class="crumb"><span class="brandmark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 4.5Q7 3 12 6Q17 3 22 4.5V19Q17 17.5 12 20.5Q7 17.5 2 19ZM12 6V20.5" fill="none" stroke="#111111" stroke-width="1.8" stroke-linejoin="round"/></svg></span><span>JenfloxPlan</span><span>/</span><strong>대시보드 · 보드</strong></div>
-      <div class="search"><span>검색</span><kbd>/</kbd></div>
-      <button class="pill"><i class="dot"></i>매일 07:00 알람 ON</button>
-      <button class="btn ghost">07:00 미리보기</button>
-      <button class="btn primary">+ 새 일정</button>
-    </header>
-    <main>
-      <div class="pagehead">
-        <div class="pagetitle">
-          <span class="page-emoji"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m6-16v16"/></svg></span>
-          <h1>대시보드 · 보드</h1>
-        </div>
-        <div class="date">2026년 12월 13일 일요일 · 07:00</div>
-      </div>
-
-      <article class="callout">
-        <div class="callout-icon"><svg class="ico" viewBox="0 0 24 24"><path d="M3 5c3-1 6 0 9 2 3-2 6-3 9-2v13c-3-1-6 0-9 2-3-2-6-3-9-2zM12 7v13"/></svg></div>
-        <div class="callout-body">
-          <div class="callout-top"><strong>오늘의 잠언</strong><span>2026.12.13 시작 · Day 01 / 31 · 잠언 1:7</span></div>
-          <blockquote class="verse">여호와를 경외하는 것이 지식의 근본이거늘 미련한 자는 지혜와 훈계를 멸시하느니라.</blockquote>
-          <p class="prompt">오늘 맡은 기획과 개발의 출발점에서 가장 먼저 구해야 할 지혜는 무엇인가요?</p>
-          <div class="callout-foot">
-            <div class="flex"><span class="stack"><span class="avatar" style="--av-bg:#E9E2F1;--av-ink:#655177">기</span><span class="avatar" style="--av-bg:#F3DECF;--av-ink:#805134">디</span></span><span>팀원 2명 체크인</span></div>
-            <button class="btn">✓ 아멘 · 확인</button>
-          </div>
-        </div>
-      </article>
-
-      <section class="deadlines">
-        <div class="subhead"><h2>임박한 커트라인</h2><span style="font-size:12px;color:var(--muted)">전체 보기 →</span></div>
-        <div class="cuts">
-          <div class="cut-card"><span class="dd">D-1</span><strong>대림절 영상 최종 납품</strong><span class="cut-meta">대림절 콘텐츠 · 12.14 18:00</span></div>
-          <div class="cut-card"><span class="dd">D-2</span><strong>캠페인 기획안 확정</strong><span class="cut-meta">겨울 캠페인 · 12.15 12:00</span></div>
-          <div class="cut-card"><span class="dd">D-3</span><strong>베타 배포 마감</strong><span class="cut-meta">플래너 베타 · 12.16 17:00</span></div>
-        </div>
-      </section>
-
-      <nav class="tabs">
-        <button class="tab active">보드</button>
-        <button class="tab">월간 캘린더</button>
-        <button class="tab">커트라인</button>
-        <button class="tab">잠언 31일</button>
-      </nav>
-
-      <div class="viewhead"><h2>팀 일정 보드</h2><span class="meta">전체 11개 일정</span></div>
-      <div class="board">
-        <section class="lane todo">
-          <h3 class="lane-title"><span class="status-pill"><i class="dot"></i>예정</span><span class="count">3</span></h3>
-          <div class="task"><span class="tag upload">업로드 일정</span><strong>대림절 메시지 영상 편집</strong><span class="project">대림절 콘텐츠</span><div class="task-foot"><span>12.14 · 12:00</span><span class="avatar" style="--av-bg:#F3DECF;--av-ink:#805134">디</span></div></div>
-          <div class="task"><span class="tag assignment">과제</span><strong>주간 회고 자료 정리</strong><span class="project">팀 운영</span><div class="task-foot"><span>12.17 · 16:00</span><span class="avatar" style="--av-bg:#DBEDDB;--av-ink:#1C3829">리</span></div></div>
-          <div class="task"><span class="tag proposal">기획안 일정</span><strong>홈 화면 구성안 작성</strong><span class="project">겨울 캠페인</span><div class="task-foot"><span>12.18 · 14:00</span><span class="avatar" style="--av-bg:#E9E2F1;--av-ink:#655177">기</span></div></div>
-          <button class="lane-add">+ 새 일정</button>
-        </section>
-        <section class="lane in_progress">
-          <h3 class="lane-title"><span class="status-pill"><i class="dot"></i>진행 중</span><span class="count">3</span></h3>
-          <div class="task"><span class="tag dev">개발할 프로그램</span><strong>팀 캘린더 연동</strong><span class="project">플래너 베타</span><div class="task-foot"><span>12.15 · 15:00</span><span class="avatar" style="--av-bg:#D3E5EF;--av-ink:#183347">개</span></div></div>
-          <div class="task"><span class="tag cutoff">프로젝트 커트라인</span><strong>대림절 영상 최종 납품</strong><span class="project">대림절 콘텐츠</span><div class="task-foot"><span>12.14 · 18:00</span><span class="avatar" style="--av-bg:#F3DECF;--av-ink:#805134">디</span></div></div>
-          <div class="task"><span class="tag cutoff">프로젝트 커트라인</span><strong>베타 배포 마감</strong><span class="project">플래너 베타</span><div class="task-foot"><span>12.16 · 17:00</span><span class="avatar" style="--av-bg:#D3E5EF;--av-ink:#183347">개</span></div></div>
-          <button class="lane-add">+ 새 일정</button>
-        </section>
-        <section class="lane review">
-          <h3 class="lane-title"><span class="status-pill"><i class="dot"></i>검수</span><span class="count">2</span></h3>
-          <div class="task"><span class="tag proposal">기획안 일정</span><strong>겨울 캠페인 기획서 검토</strong><span class="project">겨울 캠페인</span><div class="task-foot"><span>12.14 · 10:00</span><span class="avatar" style="--av-bg:#E9E2F1;--av-ink:#655177">기</span></div></div>
-          <div class="task"><span class="tag cutoff">프로젝트 커트라인</span><strong>캠페인 기획안 확정</strong><span class="project">겨울 캠페인</span><div class="task-foot"><span>12.15 · 12:00</span><span class="avatar" style="--av-bg:#DBEDDB;--av-ink:#1C3829">리</span></div></div>
-          <button class="lane-add">+ 새 일정</button>
-        </section>
-        <section class="lane done">
-          <h3 class="lane-title"><span class="status-pill"><i class="dot"></i>완료</span><span class="count">3</span></h3>
-          <div class="task done"><span class="tag assignment">과제</span><strong>브랜드 가이드 정리</strong><span class="project">겨울 캠페인</span><div class="task-foot"><span>12.12 · 18:00</span><span class="avatar" style="--av-bg:#F3DECF;--av-ink:#805134">디</span></div></div>
-          <div class="task done"><span class="tag upload">업로드 일정</span><strong>티저 릴스 게시</strong><span class="project">대림절 콘텐츠</span><div class="task-foot"><span>12.11 · 17:00</span><span class="avatar" style="--av-bg:#E9E2F1;--av-ink:#655177">기</span></div></div>
-          <div class="task done"><span class="tag dev">개발할 프로그램</span><strong>팀 계정 권한 설정</strong><span class="project">플래너 베타</span><div class="task-foot"><span>12.10 · 15:00</span><span class="avatar" style="--av-bg:#D3E5EF;--av-ink:#183347">개</span></div></div>
-          <button class="lane-add">+ 새 일정</button>
-        </section>
-      </div>
-    </main>
-  </div>
-</div>
-</body>
-</html>
+<header id="head"></header>
+<main><div id="strip" class="strip"></div><div id="view"></div></main>
+<dialog id="panel"></dialog>
+<script>
+const $=id=>document.getElementById(id), esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const logo="<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\n  <rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#FFFFFF\"/>\n  <g transform=\"translate(5 5) scale(2.25)\">\n    <path d=\"M2 4.5Q7 3 12 6Q17 3 22 4.5V19Q17 17.5 12 20.5Q7 17.5 2 19ZM12 6V20.5\" fill=\"none\" stroke=\"#111111\" stroke-width=\"1.8\" stroke-linejoin=\"round\"/>\n  </g>\n</svg>", readings=[
+  {
+    "day": 1,
+    "chapter": 1,
+    "reference": "잠언 1:7",
+    "theme": "지혜의 시작",
+    "verse": "여호와를 경외하는 것이 지식의 근본이거늘 미련한 자는 지혜와 훈계를 멸시하느니라.",
+    "team_prompt": "오늘 맡은 기획과 개발의 출발점에서 가장 먼저 구해야 할 지혜는 무엇인가요?"
+  },
+  {
+    "day": 2,
+    "chapter": 2,
+    "reference": "잠언 2:6",
+    "theme": "지혜의 근원",
+    "verse": "대저 여호와는 지혜를 주시며 지식과 명철을 그 입에서 내심이며.",
+    "team_prompt": "막히는 문제를 혼자 끌어안기보다 지혜를 구하고 팀원과 투명하게 나눠 보세요."
+  },
+  {
+    "day": 3,
+    "chapter": 3,
+    "reference": "잠언 3:5-6",
+    "theme": "신뢰와 인도하심",
+    "verse": "너는 마음을 다하여 여호와를 신뢰하고 네 명철을 의지하지 말라. 너는 범사에 그를 인정하라 그리하면 네 길을 지도하시리라.",
+    "team_prompt": "오늘 일정 중 내 계산보다 신뢰와 차분한 순종이 필요한 일은 무엇인가요?"
+  },
+  {
+    "day": 4,
+    "chapter": 4,
+    "reference": "잠언 4:23",
+    "theme": "마음을 지키는 하루",
+    "verse": "모든 지킬 만한 것 중에 더욱 네 마음을 지키라 생명의 근원이 이에서 남이니라.",
+    "team_prompt": "마감 압박 속에서도 조급함에 흔들리지 않고 중심을 지키는 한 가지 습관을 정해 보세요."
+  },
+  {
+    "day": 5,
+    "chapter": 5,
+    "reference": "잠언 5:21",
+    "theme": "정직한 시선",
+    "verse": "대저 사람의 길은 여호와의 눈 앞에 있나니 그가 그 사람의 모든 길을 평탄하게 하시느니라.",
+    "team_prompt": "보이지 않는 디테일과 마감 약속까지 성실하게 챙기는 하루를 만들어 봅시다."
+  },
+  {
+    "day": 6,
+    "chapter": 6,
+    "reference": "잠언 6:6-8",
+    "theme": "미리 준비하는 성실함",
+    "verse": "게으른 자여 개미에게 가서 그가 하는 것을 보고 지혜를 얻으라. 개미는 두령도 없고 감독자도 없고 통치자도 없으되 먹을 것을 여름 동안에 예비하며 추수 때에 양식을 모으느니라.",
+    "team_prompt": "프로젝트 커트라인 직전에 몰리지 않도록 오늘 미리 당겨둘 작은 작업 하나를 골라 보세요."
+  },
+  {
+    "day": 7,
+    "chapter": 7,
+    "reference": "잠언 7:2-3",
+    "theme": "마음판에 새기는 원칙",
+    "verse": "내 계명을 지켜 살며 내 법을 네 눈동자처럼 지키라. 이것을 네 손가락에 매며 이것을 네 마음판에 새기라.",
+    "team_prompt": "우리 팀이 끝까지 지키고 싶은 핵심 기준 한 가지를 다시 떠올려 봅시다."
+  },
+  {
+    "day": 8,
+    "chapter": 8,
+    "reference": "잠언 8:17",
+    "theme": "간절히 찾는 지혜",
+    "verse": "나를 사랑하는 자들이 나의 사랑을 입으며 나를 간절히 찾는 자가 나를 만날 것이니라.",
+    "team_prompt": "오늘 아침 가장 중요한 우선순위 한 가지에 온 마음을 집중해 보세요."
+  },
+  {
+    "day": 9,
+    "chapter": 9,
+    "reference": "잠언 9:9",
+    "theme": "피드백을 기뻐하는 태도",
+    "verse": "지혜 있는 자에게 교훈을 더하라 그가 더욱 지혜로워질 것이요 의로운 사람을 가르치라 그의 학식이 더하리라.",
+    "team_prompt": "기획안이나 코드 리뷰 피드백을 성장의 선물로 받아들이는 하루가 되어 봅시다."
+  },
+  {
+    "day": 10,
+    "chapter": 10,
+    "reference": "잠언 10:4",
+    "theme": "부지런한 손",
+    "verse": "손을 게으르게 놀리는 자는 가난하게 되고 손이 부지런한 자는 부하게 되느니라.",
+    "team_prompt": "거창한 계획보다 오늘 손으로 완수할 구체적인 산출물 하나를 마무리해 보세요."
+  },
+  {
+    "day": 11,
+    "chapter": 11,
+    "reference": "잠언 11:14",
+    "theme": "함께 의논하는 힘",
+    "verse": "지략이 없으면 백성이 망하여도 지략이 많으면 평안을 누리느니라.",
+    "team_prompt": "중요한 결정을 내리기 전 팀원의 시선을 한 번 더 물어보는 여유를 가져 봅시다."
+  },
+  {
+    "day": 12,
+    "chapter": 12,
+    "reference": "잠언 12:18",
+    "theme": "살리는 언어",
+    "verse": "칼로 찌름 같이 함부로 말하는 자가 있거니와 지혜로운 자의 혀는 양약과 같으니라.",
+    "team_prompt": "오늘 팀 채팅과 코멘트에서 동료를 세워 주는 따뜻한 한마디를 먼저 건네 보세요."
+  },
+  {
+    "day": 13,
+    "chapter": 13,
+    "reference": "잠언 13:4",
+    "theme": "실행으로 이어지는 열망",
+    "verse": "게으른 자는 마음으로 원하여도 얻지 못하나 부지런한 자의 마음은 풍족함을 얻느니라.",
+    "team_prompt": "머릿속에만 둔 아이디어를 오늘 30분 안에 실행 가능한 첫 단계로 옮겨 보세요."
+  },
+  {
+    "day": 14,
+    "chapter": 14,
+    "reference": "잠언 14:23",
+    "theme": "말보다 꾸준한 수고",
+    "verse": "모든 수고에는 이익이 있어도 입술의 말은 궁핍을 이룰 뿐이니라.",
+    "team_prompt": "긴 회의보다 명확한 담당자와 마감 시한을 정해 실제로 한 걸음 나아가 봅시다."
+  },
+  {
+    "day": 15,
+    "chapter": 15,
+    "reference": "잠언 15:1",
+    "theme": "부드러운 대답",
+    "verse": "유순한 대답은 분노를 쉬게 하여도 과격한 말은 노를 격동하느니라.",
+    "team_prompt": "일정 조율이나 의견 충돌이 생길 때 한 호흡 고르고 부드럽게 답해 보세요."
+  },
+  {
+    "day": 16,
+    "chapter": 16,
+    "reference": "잠언 16:3",
+    "theme": "계획을 맡기는 평안",
+    "verse": "너의 행사를 여호와께 맡기라 그리하면 네가 경영하는 것이 이루어지리라.",
+    "team_prompt": "오늘 적어 둔 업로드·개발·과제 일정을 온전히 맡기며 감사로 하루를 시작해 봅시다."
+  },
+  {
+    "day": 17,
+    "chapter": 17,
+    "reference": "잠언 17:17",
+    "theme": "어려울 때 빛나는 동료애",
+    "verse": "친구는 사랑이 끊어지지 아니하고 형제는 위급한 때를 위하여 났느니라.",
+    "team_prompt": "일정이 벅찬 팀원이 있다면 먼저 안부를 묻고 도울 부분을 찾아보세요."
+  },
+  {
+    "day": 18,
+    "chapter": 18,
+    "reference": "잠언 18:13",
+    "theme": "끝까지 듣는 지혜",
+    "verse": "사연을 듣기 전에 대답하는 자는 미련하여 욕을 당하느니라.",
+    "team_prompt": "결론을 서두르기 전에 상대의 맥락과 요구사항을 끝까지 경청해 봅시다."
+  },
+  {
+    "day": 19,
+    "chapter": 19,
+    "reference": "잠언 19:21",
+    "theme": "큰 뜻을 향한 유연함",
+    "verse": "사람의 마음에는 많은 계획이 있어도 오직 여호와의 뜻만이 완전히 서리라.",
+    "team_prompt": "예상치 못한 일정 변경 앞에서도 당황하지 않고 유연하게 우선순위를 조정해 보세요."
+  },
+  {
+    "day": 20,
+    "chapter": 20,
+    "reference": "잠언 20:18",
+    "theme": "의논으로 세우는 전략",
+    "verse": "경영은 의논함으로 성취하나니 지략을 베풀고 전쟁할지니라.",
+    "team_prompt": "큰 마일스톤을 앞두고 팀의 역할과 커트라인을 다시 한번 명확히 맞춰 봅시다."
+  },
+  {
+    "day": 21,
+    "chapter": 21,
+    "reference": "잠언 21:5",
+    "theme": "성실한 계획과 속도",
+    "verse": "부지런한 자의 경영은 풍부함에 이를 것이나 조급한 자는 궁핍함에 이를 따름이니라.",
+    "team_prompt": "빨리 끝내는 것보다 꼼꼼하게 완성도를 지키는 꾸준한 리듬을 선택해 보세요."
+  },
+  {
+    "day": 22,
+    "chapter": 22,
+    "reference": "잠언 22:29",
+    "theme": "숙련된 전문성",
+    "verse": "네가 자기의 일에 능숙한 사람을 보았느냐 이러한 사람은 왕 앞에 설 것이요 천한 자 앞에 서지 아니하리라.",
+    "team_prompt": "오늘 내가 맡은 결과물의 품질을 한 단계 끌어올릴 디테일 하나를 다듬어 봅시다."
+  },
+  {
+    "day": 23,
+    "chapter": 23,
+    "reference": "잠언 23:17-18",
+    "theme": "흔들리지 않는 소망",
+    "verse": "네 마음으로 죄인의 형통을 부러워하지 말고 항상 여호와를 경외하라. 정녕히 네 장래가 있겠고 네 소망이 끊어지지 아니하리라.",
+    "team_prompt": "남과 비교하기보다 우리 팀만의 속도와 방향을 믿고 차분히 나아가 보세요."
+  },
+  {
+    "day": 24,
+    "chapter": 24,
+    "reference": "잠언 24:16",
+    "theme": "다시 일어서는 회복력",
+    "verse": "대저 의인은 일곱 번 넘어질지라도 다시 일어나려니와 악인은 재앙으로 말미암아 엎드러지느니라.",
+    "team_prompt": "시행착오나 지연이 있었더라도 자책 대신 다음 복구 계획을 세우고 다시 일어섭시다."
+  },
+  {
+    "day": 25,
+    "chapter": 25,
+    "reference": "잠언 25:11",
+    "theme": "때에 맞는 말",
+    "verse": "경우에 합당한 말은 아로새긴 은 쟁반에 금 사과니라.",
+    "team_prompt": "오늘 발표·공유·업로드 문구에서 듣는 이에게 꼭 필요한 핵심을 간결하게 담아 보세요."
+  },
+  {
+    "day": 26,
+    "chapter": 26,
+    "reference": "잠언 26:20",
+    "theme": "평화를 지키는 소통",
+    "verse": "나무가 다하면 불이 꺼지고 말쟁이가 없어지면 다툼이 쉬느니라.",
+    "team_prompt": "불필요한 추측 대신 사실과 해결책 중심으로 소통해 팀의 에너지를 아껴 봅시다."
+  },
+  {
+    "day": 27,
+    "chapter": 27,
+    "reference": "잠언 27:17",
+    "theme": "서로를 빛내는 팀워크",
+    "verse": "철이 철을 날카롭게 하는 것 같이 사람이 그의 친구의 얼굴을 빛나게 하느니라.",
+    "team_prompt": "팀원의 강점이 더 빛날 수 있도록 서로의 작업을 점검하고 격려해 보세요."
+  },
+  {
+    "day": 28,
+    "chapter": 28,
+    "reference": "잠언 28:13",
+    "theme": "정직한 공유와 회복",
+    "verse": "자기의 죄를 숨기는 자는 형통하지 못하나 죄를 자복하고 버리는 자는 불쌍히 여김을 받으리라.",
+    "team_prompt": "일정 지연이나 이슈가 보이면 숨기지 말고 일찍 공유해 함께 해법을 찾아 봅시다."
+  },
+  {
+    "day": 29,
+    "chapter": 29,
+    "reference": "잠언 29:18",
+    "theme": "비전이 있는 질서",
+    "verse": "묵시가 없으면 백성이 방자히 행하거니와 율법을 지키는 자는 복이 있느니라.",
+    "team_prompt": "이번 프로젝트가 궁극적으로 누구에게 어떤 유익을 주는지 비전을 다시 확인해 보세요."
+  },
+  {
+    "day": 30,
+    "chapter": 30,
+    "reference": "잠언 30:8-9",
+    "theme": "자족과 균형",
+    "verse": "나를 가난하게도 마옵시고 부하게도 마옵시고 오직 필요한 양식으로 나를 먹이시옵소서.",
+    "team_prompt": "과욕으로 일정을 무리하게 채우기보다 지속 가능한 건강한 페이스를 지켜 봅시다."
+  },
+  {
+    "day": 31,
+    "chapter": 31,
+    "reference": "잠언 31:25-26",
+    "theme": "내일을 웃으며 맞는 준비",
+    "verse": "능력과 존귀로 옷을 삼고 후일을 웃으며 입을 열어 지혜를 베풀며 그의 혀로 인애의 법을 말하며.",
+    "team_prompt": "한 달의 잠언 여정을 마무리하며 감사했던 성취를 나누고 다음 달을 기쁘게 준비해 봅시다."
+  }
+];
+const paths={
+  board: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m6-16v16"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/>',
+  flag: '<path d="M5 21V4c4-4 9 4 14 0v10c-5 4-10-4-14 0"/>',
+  book: '<path d="M3 5c3-1 6 0 9 2 3-2 6-3 9-2v13c-3-1-6 0-9 2-3-2-6-3-9-2zM12 7v13"/>',
+  search: '<circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/>',
+  chevrons: '<path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/>',
+  sunrise: '<path d="M2 17h20M5 21h14M7 17a5 5 0 0 1 10 0M12 3v4M3 9l3 2m15-2-3 2"/>',
+  bell: '<path d="M6 10a6 6 0 0 1 12 0c0 5 2 6 2 7H4c0-1 2-2 2-7M10 20h4"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>', arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
+  check: '<path d="m4 12 5 5L20 6"/>', x: '<path d="m6 6 12 12M18 6 6 18"/>',
+  menu: '<path d="M3 5h18M3 12h18M3 19h18"/>', layout: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
+  upload: '<path d="M12 15V3m-5 5 5-5 5 5M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/>',
+  dev: '<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>', assignment: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="m8 12 3 3 5-6"/>',
+  proposal: '<path d="M5 3h9l5 5v13H5zM14 3v5h5M8 12h8m-8 4h6"/>',
+  left: '<path d="m15 5-7 7 7 7"/>', right: '<path d="m9 5 7 7-7 7"/>',chat:'<path d="M4 4h16v13H9l-5 4z"/>',filter:'<path d="M3 7h5m4 0h9M3 17h10m4 0h4"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>'};
+const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24">'+paths[k]+'</svg>';
+const cats=['업로드 일정','개발할 프로그램','과제','기획안 일정','프로젝트 커트라인'],colors=['#986781','#547595','#47796B','#997338','#AD574D'],tints=['#F8F2F5','#EFF4F8','#EFF6F3','#FAF6ED','#FBF1EF'];
+const style=c=>'style="--c:'+colors[c]+';--t:'+tints[c]+'"';
+const people=['김지우','이서연','박도윤','최하은'],tabs=['월간 캘린더','보드','커트라인','잠언 31일'],week='일월화수목금토',statusNames=['예정','진행 중','검수','완료'];
+const pad=n=>String(n).padStart(2,'0'), key=d=>d.toISOString().slice(0,10), date=s=>new Date(s+'T00:00:00Z');
+const today='2026-12-14';
+let selected=today,tab=0,cat=-1,me=0,checks=[1,2,3],list=false,query='',alarm='07:00',project='',person=-1;
+const items=[
+[1,3,'12월 기획 회의'],[2,1,'로그인 개선'],[3,2,'자료 조사'],[4,0,'주간 소식 발행'],[7,1,'알림 API 연동'],[7,3,'연말 특집 구성'],[9,0,'티저 업로드'],[10,2,'QA 시나리오'],[11,4,'베타 마감'],[12,0,'쇼츠 발행'],
+[14,3,'신년 캠페인 기획안','09:30',1,'신년 캠페인',['첫 장에 캠페인 목표를 추가했어요.']],
+[14,1,'공유 캘린더 개발','14:00',2,'JenfloxPlan',['모바일에서도 확인 부탁드려요.','작은 화면에서는 일정을 아래로 옮겼어요.']],
+[14,0,'주간 영상 업로드','18:00',0,'주간 콘텐츠',[]],
+[15,2,'영상 자막 검수'],[16,4,'캠페인 최종 마감'],[17,1,'동기화 테스트'],[18,0,'메이킹 영상'],[18,3,'회고 준비'],[21,2,'피드백 정리'],[22,3,'1월 편성안'],[23,1,'검색 개선'],[24,0,'성탄 특집 발행'],[28,1,'앱 업데이트'],[29,2,'결산 보고서'],[30,4,'연말 결산 마감'],[31,0,'올해의 기록']
+].map(([d,c,title,time='11:00',owner=d%4,group='팀 프로젝트',comments=[]],id)=>({id,c,title,time,owner,group,comments:comments.map((body,n)=>({body,author:(n+3)%4})),day:'2026-12-'+pad(d),status:d<14?3:d===14?1:0,tasks:[['팀 자료 확인',true],['최종 검토',false]]}));
+const av=i=>'<span class="avatar">'+esc(people[i][0])+'</span>';
+const btn=(fn,label,cls='',attr='')=>'<button class="'+cls+'" onclick="'+fn+'" '+attr+'>'+label+'</button>';
+const sq=(k,fn,name)=>btn(fn,icon(k),'square','aria-label="'+name+'"');
+const panel=$('panel');
+function modal(title,html,drawer=false){
+ panel.className=drawer?'drawer':'';
+ panel.innerHTML='<div class="row"><h2>'+title+'</h2>'+btn('panel.close()',icon('x'),'square push','aria-label="닫기"')+'</div>'+html;
+ if(!panel.open)panel.showModal();
+}
+function render(){
+ $('head').innerHTML='<div class="logo row">'+logo+'JenfloxPlan</div><nav>'+tabs.map((t,i)=>btn('tab='+i+';render()',icon(['calendar','board','flag','book'][i])+t,'',tab===i?'aria-current="page"':'')).join('')+'</nav><span class="sync" style="margin-left:auto">실시간 연결됨</span><div class="row user" style="gap:6px">'+sq('search','filters()','검색')+btn('team()',av(me)+'<span class="memberText">'+esc(people[me])+'</span>'+icon('chevrons'),'','aria-label="팀원 전환 및 추가"')+'</div>'+btn('entry()',icon('plus')+'새 일정','primary');
+ const cut=btn('tab=2;render()',icon('flag')+'커트라인 <b>D-2</b>'+icon('right'),'pill');
+ $('strip').innerHTML=btn('reading(13)',logo.replace('<svg','<svg class="mini"')+'<b>오늘의 잠언</b><strong>잠언 14:23</strong><span class="clip">'+readings[13].verse+'</span>','verse')+'<span class="stack">'+checks.slice(0,4).map(av).join('')+' <small>'+checks.length+'/'+people.length+'명</small></span>'+btn('amen()',icon('check')+(checks.includes(me)?'확인 완료':'아멘'),'primary')+btn('settings()',icon('bell')+alarm+'<span class="wide"> 알람</span>','alarm')+cut;
+ const rows=items.filter(i=>(cat<0||cat===i.c)&&(!project||i.group===project)&&(person<0||i.owner===person)&&[i.title,i.group,people[i.owner],cats[i.c]].join(' ').toLowerCase().includes(query.toLowerCase())).sort((a,b)=>(a.day+a.time).localeCompare(b.day+b.time));
+ const filter=btn('filters()',icon('filter')+'<span class="filterText">필터</span>'+(query||cat>=0||project||person>=0?' •':''),'outline push','aria-label="필터"');
+ const legend='<div class="legend">'+cats.map((c,i)=>btn('cat=cat==='+i+'?-1:'+i+';render()','<i class="dot" '+style(i)+'></i>'+c,'','aria-pressed="'+(cat===i)+'"')).join('')+'</div>';
+ if(tab){
+ $('view').innerHTML='<div class="tools" style="margin-top:16px"><h1>'+tabs[tab]+'</h1>'+(tab===1?btn('list=!list;render()',list?'보드 보기':'목록 보기','outline'):'')+(tab===3?'':filter)+'</div>'+(tab===3?'<div class="days">'+readings.map((r,n)=>btn('reading('+n+')','<small>Day '+pad(n+1)+'</small><strong>'+r.reference+'</strong>'+r.theme,n===13?'pick':'')).join('')+'</div>':tab===1&&!list?'<div class="lanes">'+statusNames.map((s,n)=>'<div class="lane"><h3>'+s+'</h3>'+rows.filter(i=>i.status===n).map(card).join('')+'</div>').join('')+'</div>':rows.filter(i=>tab===1||i.c===4).map(card).join('')||'<p class="empty">일정이 없습니다.</p>')+(tab===3?'':legend);return}
+ const d=date(selected),y=d.getUTCFullYear(),m=d.getUTCMonth(),start=new Date(Date.UTC(y,m,1)).getUTCDay(),last=new Date(Date.UTC(y,m+1,0)).getUTCDate(),daily=rows.filter(i=>i.day===selected);
+ let grid=[...week].map(w=>'<div class="week">'+w+'</div>').join('');
+ for(let n=0;n<Math.ceil((start+last)/7)*7;n++){
+ const a=new Date(Date.UTC(y,m,n-start+1)),k=key(a),events=rows.filter(i=>i.day===k);
+ grid+='<div class="cell '+(selected===k?'pick':'')+'">'+btn("selectDay('"+k+"')",a.getUTCDate(),'date '+(k===today?'today':a.getUTCMonth()!==m?'out':''),'aria-label="'+k+'" aria-pressed="'+(k===selected)+'"')+events.slice(0,3).map(i=>btn('detail('+i.id+')',esc(i.title),'clip bar',style(i.c)+' title="'+esc(cats[i.c]+' · '+i.title)+'"')).join('')+(events.length>3?btn("selectDay('"+k+"')",'+'+(events.length-3)+'개 더보기','bar'):'')+'</div>';
+ }
+ $('view').innerHTML='<div class="split"><section><div class="tools"><h1>'+y+'년 '+(m+1)+'월</h1>'+sq('left','move(-1)','이전 달')+btn('selectDay(today)','오늘','outline')+sq('right','move(1)','다음 달')+filter+cut+'</div><div class="month">'+grid+'</div>'+legend+'</section><aside><div class="tools"><h2>'+(m+1)+'월 '+d.getUTCDate()+'일 '+week[d.getUTCDay()]+'요일</h2>'+(selected===today?'<span class="badge">오늘</span>':'')+'</div><div class="line"><span>일정 '+daily.length+'</span><span>'+icon('chat')+' 댓글 '+daily.reduce((s,i)=>s+i.comments.length,0)+'</span></div>'+(daily.map(card).join('')||'<p class="empty">이 날의 일정이 없습니다.</p>')+btn('entry()',icon('plus')+'이 날 일정 추가','outline add')+'</aside></div>';
+}
+function card(i){
+ const last=i.comments.at(-1);
+ return btn('detail('+i.id+')','<div class="meta"><b>'+(tab?i.day.slice(5)+' · ':'')+i.time+'</b> · <i class="dot" '+style(i.c)+'></i>'+cats[i.c]+'<span class="push">'+icon('chat')+' '+i.comments.length+'</span></div><h3>'+esc(i.title)+'</h3><div class="meta">'+av(i.owner)+esc(people[i.owner])+' · '+esc(i.group)+'</div>'+(last?comment(last):''),'feed')
+}
+function comment(c){return '<div class="comment"><b>'+esc(people[c.author])+'</b><p>'+esc(c.body)+'</p></div>'}
+function selectDay(k){selected=k;render()}
+function move(n){const d=date(selected);d.setUTCDate(1);d.setUTCMonth(d.getUTCMonth()+n);selectDay(key(d))}
+function options(arr,chosen){return arr.map((x,i)=>'<option value="'+i+'" '+(i===chosen?'selected':'')+'>'+esc(x)+'</option>').join('')}
+function filters(){
+ const groups=['모든 프로젝트',...new Set(items.map(i=>i.group))];
+ modal('검색 및 필터','<label>일정 검색<input id="q" value="'+esc(query)+'"></label><label>카테고리<select id="c">'+options(['전체',...cats],cat+1)+'</select></label><label>프로젝트<select id="g">'+options(groups,groups.indexOf(project))+'</select></label><label>담당자<select id="p">'+options(['전체',...people],person+1)+'</select></label>'+btn('reset()','초기화','outline')+' '+btn('applyFilters()','적용','primary'))
+}
+function reset(){cat=person=-1;query=project='';panel.close();render()}
+function applyFilters(){query=$('q').value;cat=$('c').selectedIndex-1;person=$('p').selectedIndex-1;project=$('g').selectedIndex?$('g').selectedOptions[0].text:'';panel.close();if(tab===3)tab=0;render()}
+function team(){modal('팀원 전환',people.map((p,n)=>btn('me='+n+';panel.close();render()',av(n)+esc(p)+(me===n?' ✓':''),'feed')).join('')+'<label>새 팀원<input id="name" placeholder="이름"></label>'+btn('join()','팀원 추가','primary'))}
+function join(){if($('name').value.trim()){me=people.push($('name').value.trim())-1;panel.close();render()}}
+function settings(){modal('잠언 알람','<label>매일 · Asia/Seoul<input id="time" type="time" value="'+alarm+'"></label>'+btn('reading(13)','미리보기','outline')+' '+btn('saveAlarm()','저장','primary'))}
+function saveAlarm(){alarm=$('time').value||alarm;panel.close();render()}
+function reading(n){
+ const r=readings[n];
+ modal(r.reference+' · '+r.theme,'<p>'+r.verse+'</p><p>'+r.team_prompt+'</p>'+(n===13?btn('panel.close()','5분 뒤','outline')+' '+btn('panel.close()','10분 뒤','outline')+' '+btn('amen()','아멘, 확인했어요','primary'):''))
+}
+function amen(){if(!checks.includes(me))checks.push(me);panel.close();render()}
+function entry(){modal('새 일정','<label>제목<input id="title"></label><label>카테고리<select id="kind">'+options(cats,cat<0?0:cat)+'</select></label><label>마감일<input type="date" id="due" value="'+selected+'"></label><label>마감 시각<input type="time" id="hour" value="18:00"></label>'+btn('create()','일정 추가','primary'))}
+function create(){
+ if(!$('title').value.trim()||!$('due').value)return;
+ selected=$('due').value;items.push({id:items.length,c:$('kind').selectedIndex,title:$('title').value,time:$('hour').value,day:selected,owner:me,group:project||'팀 프로젝트',comments:[],tasks:[],status:0});tab=0;reset()
+}
+function detail(id){
+ const i=items[id];if(!tab)selectDay(i.day);
+ modal('일정 상세','<small>'+cats[i.c]+' · '+esc(i.group)+'</small><label>일정 제목<input id="title" value="'+esc(i.title)+'" onchange="items['+id+'].title=this.value;render()"></label><p>'+i.day+' · '+i.time+'　'+esc(people[i.owner])+'</p><label>상태<select onchange="items['+id+'].status=this.selectedIndex;render()">'+options(statusNames,i.status)+'</select></label><h3>체크리스트</h3>'+i.tasks.map(([t,v],n)=>'<label><input type="checkbox" onchange="items['+id+'].tasks['+n+'][1]=this.checked" '+(v?'checked':'')+'> '+esc(t)+'</label>').join('')+'<input id="task" placeholder="할 일 추가">'+btn('addText('+id+',true)','항목 추가','outline')+'<p><b>팀 댓글 '+i.comments.length+'</b></p>'+i.comments.map(comment).join('')+'<input id="body" placeholder="댓글 작성">'+btn('addText('+id+',false)','등록','primary'),true)
+}
+function addText(id,task){const v=$(task?'task':'body').value.trim();if(!v)return;if(task)items[id].tasks.push([v,false]);else items[id].comments.push({author:me,body:v});render();detail(id)}
+render();
+</script></body></html>

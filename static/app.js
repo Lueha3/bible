@@ -32,6 +32,7 @@ const iconPaths = {
   upload: '<path d="M12 15V3m-5 5 5-5 5 5M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/>',
   dev: '<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>', assignment: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="m8 12 3 3 5-6"/>',
   proposal: '<path d="M5 3h9l5 5v13H5zM14 3v5h5M8 12h8m-8 4h6"/>',
+  chat: '<path d="M4 4h16v13H9l-5 4z"/>',
   left: '<path d="m15 5-7 7 7 7"/>', right: '<path d="m9 5 7 7-7 7"/>',
 };
 const icon = name => `<svg class="ico" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
@@ -40,7 +41,7 @@ const categories = { upload: '업로드 일정', dev: '개발할 프로그램', 
 const statuses = { todo: '예정', in_progress: '진행 중', review: '검수', done: '완료' };
 const priorities = { urgent: '긴급', high: '높음', normal: '보통', low: '낮음' };
 const views = {
-  board: ['대시보드 · 보드', '보드', 'board'], calendar: ['월간 캘린더', '월간 캘린더', 'calendar'],
+  calendar: ['월간 캘린더', '월간 캘린더', 'calendar'], board: ['팀 일정 보드', '보드', 'board'],
   cutoffs: ['프로젝트 커트라인', '커트라인', 'flag'], readings: ['잠언 31일', '잠언 31일', 'book'],
 };
 const alarmChoices = { off: '사용 안 함', 10: '마감 10분 전', 30: '마감 30분 전', 60: '마감 1시간 전', custom: '직접 지정' };
@@ -51,7 +52,7 @@ const palette = {
 };
 
 const state = {
-  ready: false, view: 'board', layout: store.get('selahplan_layout') === 'list' ? 'list' : 'board',
+  ready: false, view: 'calendar', selectedDate: today(), layout: store.get('selahplan_layout') === 'list' ? 'list' : 'board',
   category: '', query: '', project: '', assignee: '',
   members: [], items: [], devotional: null, calendar: null, settings: null,
   memberId: Number(store.get('selahplan_member_id')) || null,
@@ -60,6 +61,9 @@ const state = {
   reading: null, // 열려 있는 잠언 모달
 };
 const deletedIds = new Set();
+const commentCache = new Map();
+const seenComments = new Set();
+let drawerOrigin;
 
 // ---------- API ----------
 
@@ -97,12 +101,17 @@ function upsertItem(item) {
   const index = state.items.findIndex(i => i.id === item.id);
   if (index < 0) state.items.push(item);
   // 늦게 도착한 응답이 최신 변경을 덮지 않게 한다.
-  else if (item.updated_at >= state.items[index].updated_at) state.items[index] = item;
+  else if (item.updated_at >= state.items[index].updated_at) {
+    const previousCount = state.items[index].comment_count || 0;
+    if (item.comment_count > previousCount) commentCache.delete(item.id);
+    state.items[index] = { ...item, comment_count: Math.max(previousCount, item.comment_count || 0) };
+  }
   state.items.sort(dueOrder);
 }
 
 function removeItem(id) {
   deletedIds.add(id);
+  commentCache.delete(id);
   state.items = state.items.filter(i => i.id !== id);
   if (state.itemId === id && $('drawer').open) {
     state.itemId = null;
@@ -117,19 +126,26 @@ async function refresh() {
   const known = new Map(state.items.map(i => [i.id, i]));
   state.items = data.items.filter(i => !deletedIds.has(i.id)).map(i => {
     const local = known.get(i.id);
-    return local && local.updated_at > i.updated_at ? local : i;
+    const item = local && local.updated_at > i.updated_at ? local : i;
+    // 댓글은 추가만 가능하므로 늦게 도착한 응답의 낮은 수로 되돌리지 않는다.
+    return { ...item, comment_count: Math.max(local?.comment_count || 0, i.comment_count || 0) };
   });
+  for (const [id, entry] of commentCache.entries()) {
+    const item = findItem(id);
+    if (!item || entry.failed || item.comment_count !== known.get(id)?.comment_count) commentCache.delete(id);
+  }
+  if (!state.year || (state.selectedDate === state.currentDate && state.currentDate !== today())) goToday();
+  state.currentDate = today();
   Object.assign(state, {
     members: data.members, devotional: data.devotional, calendar: data.calendar, settings: data.settings,
     syncMode: data.sync_mode || state.syncMode || 'sse',
   });
   if (!me()) state.memberId = data.members[0]?.id ?? null;
-  if (!state.year) goToday();
   if (state.itemId && !findItem(state.itemId)) removeItem(state.itemId);
   state.ready = true;
   render();
   syncDrawer();
-  if (state.itemId) loadComments(state.itemId);
+  if (state.itemId && !commentCache.has(state.itemId)) loadComments(state.itemId);
 }
 
 async function refreshDevotional() {
@@ -139,9 +155,7 @@ async function refreshDevotional() {
 }
 
 function goToday() {
-  const [year, month] = today().split('-').map(Number);
-  state.year = year;
-  state.month = month - 1;
+  selectDate(today());
 }
 
 // ---------- 조각 ----------
@@ -190,21 +204,15 @@ function renderSidebar() {
 
 function renderHero() {
   const d = state.devotional;
-  const day = `Day ${pad(d.day_number)} / ${d.total_days}`;
-  const start = dots(d.cycle_start_date);
-  $('heroMeta').textContent = {
-    upcoming: `${start} 시작 예정 · ${day} 미리보기 · ${d.reading.reference}`,
-    active: `${start} 시작 · ${day}${d.cycle > 1 ? ` · ${d.cycle}회차` : ''} · ${d.reading.reference}`,
-    completed: `${start} 시작 · ${d.total_days}일 완주 · ${d.reading.reference}`,
-  }[d.status];
+  $('heroMeta').textContent = d.reading.reference;
   $('startBadge').hidden = d.status === 'active';
   $('startBadge').textContent = d.message;
   $('heroVerse').textContent = d.reading.verse;
   $('heroPrompt').textContent = d.reading.team_prompt;
-  $('checkStack').innerHTML = d.checkins.map(avatar).join('');
-  $('checkCount').textContent = d.checkins.length ? `팀원 ${d.checkins.length}명 체크인` : '아직 체크인한 팀원이 없어요';
+  $('checkStack').innerHTML = d.checkins.slice(0, 4).map(avatar).join('');
+  $('checkCount').textContent = `${d.checkins.length}/${state.members.length}명`;
   const done = checkedToday();
-  $('checkButton').innerHTML = icon('check') + (done ? '확인 완료' : '아멘 · 확인');
+  $('checkButton').innerHTML = icon('check') + (done ? '확인 완료' : '아멘');
   $('checkButton').disabled = done;
 }
 
@@ -212,7 +220,7 @@ function renderAlarmPill() {
   const { settings } = state;
   if (!settings) return;
   $('alarmPill').dataset.on = settings.alarm_enabled;
-  $('alarmLabel').textContent = `매일 ${settings.alarm_time} 알람 ${settings.alarm_enabled ? 'ON' : 'OFF'}`;
+  $('alarmLabel').textContent = settings.alarm_time;
   $('previewLabel').textContent = `${settings.alarm_time} 미리보기`;
   renderClock();
 }
@@ -223,6 +231,7 @@ function renderClock() {
   $('clock').textContent = `${y}년 ${m}월 ${d}일 ${WEEKDAYS[utc(date).getUTCDay()]}요일 · ${time}:${seconds}`;
   const next = nextAlarm(state.settings, engine.beforeStart);
   const left = next ? formatLeft(next - kstNow()) : '';
+  $('alarmPill').setAttribute('aria-label', `매일 ${state.settings.alarm_time} 잠언 알람 설정 · ${state.settings.alarm_enabled ? '켜짐' : '꺼짐'}`);
   $('alarmCountdown').textContent = left && `· ${left}`;
   $('alarmPill').title = left ? `다음 알람까지 ${left} · 눌러서 설정` : '눌러서 알람 설정';
   const label = $('settingsCountdown');
@@ -243,24 +252,25 @@ function render() {
   renderAlarmPill();
   $('crumb').textContent = $('pageTitle').textContent = views[state.view][0];
   document.querySelector('.page-emoji').innerHTML = icon(views[state.view][2]);
-  $('overview').hidden = state.view !== 'board';
+  $('overview').hidden = !['calendar', 'board'].includes(state.view);
+  $('overview').dataset.activeView = state.view;
   $('tabs').innerHTML = Object.entries(views).map(([id, [, label, symbol]]) => `<button class="tab" data-view="${id}" ${state.view === id ? 'aria-current="page"' : ''}>${icon(symbol)}${label}</button>`).join('');
-  const hard = state.items.filter(i => i.category === 'cutoff' && isOpen(i) && dayDiff(i.due_date, today()) >= 0 && dayDiff(i.due_date, today()) <= 3);
-  $('strip').innerHTML = hard.map(i => `<button class="cut-card" data-item="${i.id}"><span class="dd">${countdown(i.due_date)}</span><strong>${esc(i.title)}</strong><span class="cut-meta">${esc(i.project)} · ${shortDate(i.due_date)} ${esc(i.due_time)}</span></button>`).join('') || '<p class="empty">3일 이내 커트라인이 없습니다.</p>';
+  $('strip').innerHTML = cutoffPill('strip');
   renderView();
 
   if (marker) $(region).querySelector(marker)?.focus({ preventScroll: true });
 }
 
 function task(i) {
-  const late = isOpen(i) && i.due_date < today();
-  return `<button class="task ${i.status}" data-item="${i.id}">${tag(i.category)}<strong>${esc(i.title)}</strong><span class="project">${esc(i.project)}</span><span class="task-foot"><span class="flex">${icon(i.status === 'done' ? 'check' : 'calendar')}${shortDate(i.due_date)} · ${esc(i.due_time)}</span>${late ? `<span class="dd">${countdown(i.due_date)}</span>` : ''}${avatar(member(i.assignee_id))}</span></button>`;
+  const late = isOpen(i) && i.due_date <= today();
+  return `<button class="task ${i.status}" data-item="${i.id}">${tag(i.category)}<strong>${esc(i.title)}</strong><span class="project">${esc(i.project)}</span><span class="task-foot"><span class="flex">${icon(i.status === 'done' ? 'check' : 'calendar')}${shortDate(i.due_date)} · ${esc(i.due_time)}</span>${late ? `<span class="dd late">${countdown(i.due_date)}</span>` : ''}${avatar(member(i.assignee_id))}</span></button>`;
 }
 
 function listRow(i) {
   const done = i.status === 'done';
+  const late = !done && i.due_date <= today();
   return `<div class="list-row ${i.status}"><button class="tick" data-toggle="${i.id}" aria-pressed="${done}" aria-label="${esc(i.title)} 완료">${icon('check')}</button>
- <button class="list-main" data-item="${i.id}">${tag(i.category)}<span><strong>${esc(i.title)}</strong><small>${esc(i.project)} · ${statuses[i.status]}</small></span>${done ? '<span></span>' : `<span class="dd">${countdown(i.due_date)}</span>`}<small class="when">${shortDate(i.due_date)} · ${esc(i.due_time)}</small>${avatar(member(i.assignee_id))}</button></div>`;
+ <button class="list-main" data-item="${i.id}">${tag(i.category)}<span><strong>${esc(i.title)}</strong><small>${esc(i.project)} · ${statuses[i.status]}</small></span>${done ? '<span></span>' : `<span class="dd ${late ? 'late' : ''}">${countdown(i.due_date)}</span>`}<small class="when">${shortDate(i.due_date)} · ${esc(i.due_time)}</small>${avatar(member(i.assignee_id))}</button></div>`;
 }
 
 function viewHead(title, aside = '') {
@@ -278,11 +288,21 @@ function renderView() {
   const list = filtered();
   const html = { board: boardView, calendar: calendarView, cutoffs: cutoffView, readings: readingsView }[state.view](list);
   $('view').innerHTML = html;
+  if (state.view === 'calendar') {
+    for (const item of list) {
+      if (item.due_date === state.selectedDate && item.comment_count && !commentCache.has(item.id)) loadComments(item.id);
+    }
+  }
+}
+
+function categoryLegend(extra = '') {
+  const buttons = Object.entries(categories).map(([id, label]) => `<button class="${id}" data-category="${id}" aria-pressed="${state.category === id}"><i class="dot"></i>${label}</button>`).join('');
+  return `<div class="legend ${extra}" aria-label="카테고리 필터">${buttons}</div>`;
 }
 
 function boardView(list) {
   const layout = `<div class="segment" role="group" aria-label="보기 방식"><button data-layout="board" aria-pressed="${state.layout === 'board'}">보드</button><button data-layout="list" aria-pressed="${state.layout === 'list'}">목록</button></div>`;
-  const head = viewHead('팀 일정 보드', `<div class="filters"><span class="meta">전체 ${list.length}개 일정</span>${filterControls()}${layout}</div>`);
+  const head = `${viewHead('팀 일정 보드', `<div class="filters"><span class="meta">전체 ${list.length}개 일정</span>${filterControls()}${layout}</div>`)}${categoryLegend('view-legend')}`;
   if (state.layout === 'list') {
     const ordered = [...list.filter(isOpen), ...list.filter(i => !isOpen(i))];
     return `${head}<div class="list">${ordered.map(listRow).join('') || '<p class="empty">일정이 없습니다</p>'}</div>`;
@@ -293,27 +313,78 @@ function boardView(list) {
   }).join('')}</div>`;
 }
 
+function selectDate(key) {
+  state.selectedDate = key;
+  const date = utc(key);
+  state.year = date.getUTCFullYear();
+  state.month = date.getUTCMonth();
+}
+
+function cutoffPill(slot) {
+  const hard = state.items.filter(i => i.category === 'cutoff' && isOpen(i)
+    && dayDiff(i.due_date, today()) >= 0 && dayDiff(i.due_date, today()) <= 3).sort(dueOrder);
+  const label = hard.length ? `커트라인 <b>${countdown(hard[0].due_date)}</b>${hard.length > 1 ? ` +${hard.length - 1}건` : ''}` : '커트라인 임박 0건';
+  return `<button class="cutoff-pill" data-view="cutoffs" data-slot="${slot}">${icon('flag')}${label}</button>`;
+}
+
 function calendarView(list) {
   const first = new Date(Date.UTC(state.year, state.month, 1)).getUTCDay();
   const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
+  const byDate = new Map();
+  for (const item of list.sort(dueOrder)) {
+    if (!byDate.has(item.due_date)) byDate.set(item.due_date, []);
+    byDate.get(item.due_date).push(item);
+  }
+  const now = today();
   const cells = Array.from({ length: Math.ceil((first + last) / 7) * 7 }, (_, n) => {
-    const day = n - first + 1;
-    if (day < 1 || day > last) return '<div class="daycell outside"></div>';
-    const key = `${state.year}-${pad(state.month + 1)}-${pad(day)}`;
-    const chips = list.filter(i => i.due_date === key).map(i => `<button class="calchip ${i.category}" data-item="${i.id}" title="${esc(i.title)}" aria-label="${categories[i.category]} · ${esc(i.title)}">${esc(i.title)}</button>`).join('');
-    return `<div class="daycell ${key === today() ? 'today' : ''}"><button class="daynum" data-new-date="${key}" aria-label="${key} 일정 추가">${day}</button>${chips}</div>`;
+    const date = new Date(Date.UTC(state.year, state.month, n - first + 1));
+    const key = date.toISOString().slice(0, 10);
+    const selected = key === state.selectedDate;
+    const items = byDate.get(key) || [];
+    const chips = items.slice(0, 3).map(i => {
+      const label = esc(`${key} · ${i.due_time} · ${categories[i.category]} · ${i.title}`);
+      return `<button class="calchip ${i.category} ${i.status}" data-item="${i.id}" data-slot="calendar" title="${label}" aria-label="${label}">${i.status === 'done' ? '<span class="caldone">✓</span>' : ''}<span class="caltime">${esc(i.due_time)}</span><span class="caltext">${esc(i.title)}</span></button>`;
+    }).join('');
+    const more = items.length > 3 ? `<button class="calmore" data-select-date="${key}" data-slot="more">+${items.length - 3}개 더보기</button>` : '';
+    return `<div class="daycell ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${key}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${chips}${more}</div>`;
   }).join('');
-  return `${viewHead(`${state.year}년 ${state.month + 1}월`, `<div class="filters">${filterControls()}<button class="iconbtn" data-month="-1" aria-label="이전 달">${icon('left')}</button><button class="btn" data-action="today">오늘</button><button class="iconbtn" data-month="1" aria-label="다음 달">${icon('right')}</button></div>`)}<div class="month">${Array.from(WEEKDAYS, x => `<div class="weekday">${x}</div>`).join('')}${cells}</div>`;
+  const active = state.category || state.query || state.project || state.assignee;
+  return `<div class="calendar-split"><section class="calendar-main" aria-labelledby="viewTitle"><div class="calendar-tools">
+ <h1 id="viewTitle">${state.year}년 ${state.month + 1}월</h1><div class="flex month-nav"><button class="iconbtn" data-month="-1" aria-label="이전 달">${icon('left')}</button><button class="btn" data-action="today">오늘</button><button class="iconbtn" data-month="1" aria-label="다음 달">${icon('right')}</button></div>
+ <div class="filters">${filterControls()}${active ? '<button class="btn" data-action="reset">초기화</button>' : ''}</div>${cutoffPill('tools')}
+ </div><div class="month">${Array.from(WEEKDAYS, x => `<div class="weekday">${x}</div>`).join('')}${cells}</div>${categoryLegend()}</section>
+ <aside class="day-feed" aria-labelledby="feedDate" tabindex="-1">${calendarFeed(byDate.get(state.selectedDate) || [])}</aside></div>`;
+}
+
+function calendarFeed(items) {
+  const date = utc(state.selectedDate);
+  const heading = `${date.getUTCMonth() + 1}월 ${date.getUTCDate()}일 ${WEEKDAYS[date.getUTCDay()]}요일`;
+  const count = items.reduce((sum, item) => sum + (item.comment_count || 0), 0);
+  const rows = items.map(i => {
+    const person = member(i.assignee_id);
+    return `<button class="feed-row ${i.category} ${i.status}" data-item="${i.id}" data-slot="feed">
+ <span class="meta"><b>${esc(i.due_time)}</b><i class="dot"></i>${categories[i.category]}<span class="feed-count">${icon('chat')} <span>${i.comment_count || 0}</span></span></span>
+ <strong class="feed-title">${i.status === 'done' ? '✓ ' : ''}${esc(i.title)}</strong>
+ <span class="meta">${avatar(person)}${esc(person?.name ?? '미지정')} · ${esc(i.project)}</span>
+ <span class="feed-preview" ${i.comment_count || commentCache.get(i.id)?.failed ? '' : 'hidden'}>${commentPreview(commentCache.get(i.id))}</span></button>
+ <button class="link feed-retry" data-retry-comments="${i.id}" ${commentCache.get(i.id)?.failed ? '' : 'hidden'}>댓글 다시 불러오기</button>`;
+  }).join('');
+  const hasItems = state.items.some(i => i.due_date === state.selectedDate);
+  return `<div class="calendar-tools feed-heading" aria-live="polite"><h2 id="feedDate">${heading}</h2>${state.selectedDate === today() ? '<span class="today-badge">오늘</span>' : ''}</div>
+ <div class="feed-summary" aria-live="polite"><span>일정 ${items.length}</span><span>${icon('chat')} 댓글 <span id="feedCommentTotal">${count}</span></span></div>
+ ${rows || `<p class="empty">${hasItems ? '필터에 맞는 일정이 없습니다.' : '이 날의 일정이 없습니다.'}</p>`}
+ <button class="btn feed-add" data-new-date="${state.selectedDate}">${icon('plus')}이 날 일정 추가</button>`;
 }
 
 function cutoffView(list) {
   const visible = new Set(list.map(i => i.project));
   const cuts = state.items.filter(i => i.category === 'cutoff' && visible.has(i.project));
-  return `${viewHead('프로젝트별 마감', `<div class="filters"><span class="meta">마감일 빠른 순</span>${filterControls()}</div>`)}<div class="project-table"><div class="pr-row head"><span>프로젝트</span><span>일정 완료율</span><span>마감 일시</span><span>D-Day</span></div>${cuts.map(i => {
+  return `${viewHead('프로젝트별 마감', `<div class="filters"><span class="meta">마감일 빠른 순</span>${filterControls()}</div>`)}${categoryLegend('view-legend')}<div class="project-table"><div class="pr-row head"><span>프로젝트</span><span>일정 완료율</span><span>마감 일시</span><span>D-Day</span></div>${cuts.map(i => {
     const group = state.items.filter(t => t.project === i.project);
     const done = group.filter(t => !isOpen(t)).length;
     const pct = Math.round(done / group.length * 100);
-    return `<button class="pr-row" data-item="${i.id}"><span><strong>${esc(i.project)}</strong><small>${esc(i.title)}</small></span><span><small>${pct}% · ${done}/${group.length}</small><span class="progress"><i style="width:${pct}%"></i></span></span><span>${shortDate(i.due_date)} · ${esc(i.due_time)}</span><span class="dd">${isOpen(i) ? countdown(i.due_date) : '완료'}</span></button>`;
+    const late = isOpen(i) && i.due_date <= today();
+    return `<button class="pr-row" data-item="${i.id}"><span><strong>${esc(i.project)}</strong><small>${esc(i.title)}</small></span><span><small>${pct}% · ${done}/${group.length}</small><span class="progress"><i style="width:${pct}%"></i></span></span><span>${shortDate(i.due_date)} · ${esc(i.due_time)}</span><span class="dd ${late ? 'late' : ''}">${isOpen(i) ? countdown(i.due_date) : '완료'}</span></button>`;
   }).join('') || '<p class="empty">해당하는 커트라인이 없습니다.</p>'}</div>`;
 }
 
@@ -354,7 +425,16 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
   const index = dialogStack.indexOf(dialog);
   if (index >= 0) dialogStack.splice(index, 1);
   hostNotices();
-  if (dialog.id === 'drawer') { flushDrawer(); state.itemId = null; }
+  if (dialog.id === 'drawer') {
+    flushDrawer();
+    state.itemId = null;
+    if (drawerOrigin) {
+      const { id, slot } = drawerOrigin;
+      const selector = slot ? `[data-item="${id}"][data-slot="${CSS.escape(slot)}"]` : `[data-item="${id}"]`;
+      (document.querySelector(selector) || $('view').querySelector('.daynum[aria-pressed="true"]'))?.focus({ preventScroll: true });
+      drawerOrigin = null;
+    }
+  }
   if (dialog.id === 'alarm') { state.reading = null; stopFlash(); }
 }));
 
@@ -385,7 +465,7 @@ function openReading({ mode = 'open', day = null, blocked = false } = {}) {
   state.reading = { date: target, preview };
   $('alarm').innerHTML = `${closeButton()}<div class="alarm-icon">${icon('sunrise')}</div>
  ${isToday && d.status !== 'active' ? `<span class="startbadge">${esc(d.message)}</span>` : ''}
- <div class="hero-meta">Day ${pad(number)} / ${d.total_days} · ${dots(shownDate)}</div><h2 id="alarmTitle">${esc(title)}</h2>
+ <div class="hero-meta">Day ${pad(number)} / ${d.total_days} · ${dots(shownDate)}${isToday ? ` · ${dots(d.cycle_start_date)} 시작 · ${d.cycle}회차` : ''}</div><h2 id="alarmTitle">${esc(title)}</h2>
  <div class="hero-kicker" style="justify-content:center;margin-top:8px">${esc(reading.reference)}</div><blockquote class="verse">${esc(reading.verse)}</blockquote><p class="prompt">${esc(reading.team_prompt)}</p>
  ${blocked ? `<button class="btn soundon" data-action="sound-on" style="margin-inline:auto">${icon('bell')}소리 켜기</button>` : ''}
  ${preview ? '' : '<input class="input" id="readingNote" maxlength="300" aria-label="한 줄 묵상" placeholder="한 줄 묵상 남기기 (선택)">'}
@@ -407,6 +487,11 @@ function renderReadingPeople() {
   const box = $('readingPeople');
   if (!box || !state.reading) return;
   const people = checkinsOf(state.reading.date);
+  const amen = $('alarm').querySelector('[data-action=amen]');
+  if (amen) {
+    amen.disabled = checkedBy(people, state.memberId);
+    amen.innerHTML = icon('check') + (amen.disabled ? '확인 완료' : '아멘, 확인했어요');
+  }
   box.innerHTML = people.length ? `<span class="stack">${people.map(avatar).join('')}</span>${people.filter(c => c.note).map(c => `<p><strong>${esc(c.member_name)}</strong> ${esc(c.note)}</p>`).join('')}` : '';
 }
 
@@ -611,17 +696,67 @@ function flushDrawer() {
   });
 }
 
-async function loadComments(id) {
-  const result = await attempt(() => api(`/api/items/${id}/comments`));
-  if (result && state.itemId === id) {
-    state.comments = result.comments;
-    renderComments();
-  }
+function commentPreview(entry) {
+  const last = entry?.comments?.at(-1);
+  if (last) return `<strong>${esc(last.member_name ?? '알 수 없음')}</strong><span>${esc(last.body)}</span>`;
+  return entry?.failed ? '댓글을 불러오지 못했습니다.' : '댓글을 불러오는 중…';
+}
+
+function updateFeedPreview(id) {
+  const item = findItem(id);
+  if (state.view !== 'calendar' || item?.due_date !== state.selectedDate) return;
+  const row = $('view').querySelector(`[data-slot="feed"][data-item="${id}"]`);
+  if (!row) return;
+  const entry = commentCache.get(id);
+  const preview = row.querySelector('.feed-preview');
+  preview.hidden = !item.comment_count && !entry?.failed;
+  preview.innerHTML = commentPreview(entry);
+  row.querySelector('.feed-count span').textContent = item.comment_count || 0;
+  const retry = $('view').querySelector(`[data-retry-comments="${id}"]`);
+  if (retry) retry.hidden = !entry?.failed;
+  $('feedCommentTotal').textContent = filtered().reduce((sum, i) =>
+    sum + (i.due_date === state.selectedDate ? i.comment_count || 0 : 0), 0);
+}
+
+function loadComments(id) {
+  const cached = commentCache.get(id);
+  if (cached?.pending) return cached.pending;
+  const entry = {};
+  commentCache.set(id, entry);
+  // 각 요청은 자신의 캐시 항목이 유효할 때만 화면과 댓글 수를 갱신한다.
+  entry.pending = api(`/api/items/${id}/comments`).then(({ comments }) => {
+    const item = findItem(id);
+    if (!item || commentCache.get(id) !== entry) return;
+    entry.comments = comments;
+    item.comment_count = comments.length;
+    if (state.itemId === id && $('drawer').open) {
+      state.comments = comments;
+      renderComments();
+    }
+  }).catch(error => {
+    if (commentCache.get(id) !== entry) return;
+    entry.failed = true;
+    if (state.itemId === id && $('drawer').open) notify(error.message, 5000);
+  }).finally(() => {
+    if (commentCache.get(id) !== entry) return;
+    delete entry.pending;
+    updateFeedPreview(id);
+  });
+  return entry.pending;
 }
 
 function addComment(comment) {
-  if (comment.item_id !== state.itemId || state.comments.some(c => c.id === comment.id)) return;
-  state.comments.push(comment);
+  const id = comment.item_id;
+  if (deletedIds.has(id) || seenComments.has(comment.id)) return;
+  seenComments.add(comment.id);
+  const item = findItem(id);
+  if (item) item.comment_count = (item.comment_count || 0) + 1;
+  commentCache.delete(id);
+  const drawerOpen = id === state.itemId && $('drawer').open;
+  const visibleInFeed = state.view === 'calendar' && item?.due_date === state.selectedDate;
+  if (drawerOpen || visibleInFeed) loadComments(id);
+  if (!drawerOpen || state.comments.some(c => c.id === comment.id)) return;
+  state.comments = [...state.comments, comment];
   renderComments();
 }
 
@@ -693,6 +828,7 @@ const engine = new AlarmEngine({
 // ---------- 실시간 동기화 ----------
 
 function setOnline(online) {
+  $('online').title = online ? '실시간 연결됨' : '재연결 중';
   $('online').dataset.state = online ? 'online' : 'offline';
   $('onlineText').textContent = online ? '실시간 연결됨' : '재연결 중';
 }
@@ -787,19 +923,23 @@ function resetFilters() {
   $('search').value = '';
 }
 
-const desktop = window.matchMedia('(min-width:1121px)');
-function moveMenu() {
-  if (desktop.matches) {
-    if ($('mobileNav').open) $('mobileNav').close();
-    $('shell').prepend($('sidebar'));
-  } else $('mobileNav').prepend($('sidebar'));
+function showSearch(open = true) {
+  $('searchField').hidden = !open;
+  const button = document.querySelector('[data-action="search"]');
+  button.setAttribute('aria-expanded', String(open));
+  (open ? $('search') : button).focus();
+}
+
+function newItem() {
+  openEntry('todo', state.view === 'calendar' ? state.selectedDate : today());
 }
 
 const actions = {
   menu: () => show($('mobileNav')),
   settings: openSettings,
   preview: () => openReading(),
-  new: () => openEntry(),
+  new: newItem,
+  search: () => showSearch($('searchField').hidden),
   checkin: () => checkin(state.devotional.date),
   amen: async () => {
     const { date } = state.reading;
@@ -809,7 +949,7 @@ const actions = {
   'sound-test': async () => { if (!(await chime())) notify('브라우저가 소리를 막고 있어요. 사이트의 소리 설정을 확인해 주세요.', 5000); },
   'verse-test': () => { $('settings').close(); engine.ringVerse('test'); },
   permission: async () => { await requestNotifications(); openSettings(); },
-  today: () => { goToday(); renderView(); },
+  today: () => { goToday(); renderView(); $('view').querySelector('[data-action=today]')?.focus(); },
   reset: () => { resetFilters(); render(); },
   delete: deleteItem,
 };
@@ -826,17 +966,29 @@ document.addEventListener('click', event => {
   const d = button.dataset;
   if ('close' in d) { button.closest('dialog').close(); return; }
   if (!state.ready && d.action !== 'menu') return;
-  if (d.view) go(d.view);
-  else if (d.category) { state.category = state.category === d.category ? '' : d.category; go(state.view === 'readings' ? 'board' : state.view); }
-  else if (d.item) openDrawer(Number(d.item));
+  if (d.view) { go(d.view); $('tabs').querySelector(`[data-view=${d.view}]`)?.focus({ preventScroll: true }); }
+  else if (d.category) { state.category = state.category === d.category ? '' : d.category; go(state.view === 'readings' ? 'calendar' : state.view); }
+  else if (d.selectDate) {
+    selectDate(d.selectDate);
+    renderView();
+    if (d.slot === 'more' && window.matchMedia('(width < 960px)').matches) $('view').querySelector('.day-feed').focus();
+    else $('view').querySelector('.daynum[aria-pressed="true"]')?.focus({ preventScroll: true });
+  } else if (d.item) {
+    const id = Number(d.item);
+    const item = findItem(id);
+    if (!item) return;
+    drawerOrigin = { id, slot: d.slot };
+    if (d.slot === 'calendar') { selectDate(item.due_date); renderView(); }
+    openDrawer(id);
+  } else if (d.retryComments) loadComments(Number(d.retryComments));
   else if (d.day) openReading({ day: Number(d.day) });
   else if (d.newStatus || d.newDate) openEntry(d.newStatus, d.newDate);
   else if (d.layout) { state.layout = d.layout; store.set('selahplan_layout', d.layout); renderView(); }
   else if (d.month) {
     const date = new Date(Date.UTC(state.year, state.month + Number(d.month), 1));
-    state.year = date.getUTCFullYear();
-    state.month = date.getUTCMonth();
+    selectDate(date.toISOString().slice(0, 10));
     renderView();
+    $('view').querySelector(`[data-month="${d.month}"]`)?.focus({ preventScroll: true });
   } else if (d.toggle) {
     const item = findItem(Number(d.toggle));
     patchItem(item.id, { status: isOpen(item) ? 'done' : 'todo' });
@@ -875,8 +1027,10 @@ const forms = {
     const result = await attempt(() => api(`/api/items/${state.itemId}/comments`, 'POST', { member_id: state.memberId, body: data.body }));
     if (!result) return;
     addComment(result.comment);
-    form.reset();
-    form.elements.body.focus();
+    if (form.isConnected && $('drawer').open && state.itemId === result.comment.item_id && form.elements.body.value === data.body) {
+      form.reset();
+      form.elements.body.focus();
+    }
   },
   async checklistForm(form, data) {
     const item = findItem(state.itemId);
@@ -890,9 +1044,10 @@ const forms = {
     if (!result) return;
     $('entry').close();
     upsertItem(result.item);
+    selectDate(result.item.due_date);
     // 방금 만든 일정이 필터에 가려지지 않게 한다.
     if (!filtered().some(i => i.id === result.item.id)) resetFilters();
-    go(state.view === 'readings' ? 'board' : state.view);
+    go(state.view === 'readings' ? 'calendar' : state.view);
     engine.checkItems();
     notify('팀 일정이 추가됐어요.');
   },
@@ -931,7 +1086,7 @@ document.addEventListener('submit', async event => {
 $('search').addEventListener('input', event => {
   state.query = event.target.value;
   if (!state.ready) return;
-  if (state.view === 'readings') go('board'); else renderView();
+  if (state.view === 'readings') go('calendar'); else renderView();
 });
 
 document.addEventListener('input', event => {
@@ -945,21 +1100,20 @@ document.addEventListener('keydown', event => {
     event.target.blur();
     return;
   }
-  if (event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]') || event.target.closest?.('input,textarea,select,[contenteditable]')) return;
+  if (event.key === 'Escape' && event.target.id === 'search') { event.preventDefault(); showSearch(false); return; }
+  if (!state.ready || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]') || event.target.closest?.('input,textarea,select,[contenteditable]')) return;
   // 한글 입력 상태에서도 동작하도록 물리 키를 본다.
-  const run = { Slash: () => $('search').focus(), KeyN: () => openEntry(), KeyB: () => openReading() }[event.code];
+  const run = { Slash: () => showSearch(), KeyN: newItem, KeyB: () => openReading() }[event.code];
   if (run) { event.preventDefault(); run(); }
 });
 
 for (const name of ['pointerdown', 'keydown']) document.addEventListener(name, unlockAudio, { once: true, capture: true });
 window.addEventListener('focus', () => { if (!$('alarm').open) stopFlash(); });
-desktop.addEventListener('change', moveMenu);
 
 // ---------- 시작 ----------
 
 $('icons').innerHTML = Object.entries(iconPaths).map(([name, path]) => `<symbol id="i-${name}" viewBox="0 0 24 24">${path}</symbol>`).join('');
 document.querySelectorAll('[data-i]').forEach(element => { element.outerHTML = icon(element.dataset.i); });
-moveMenu();
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
@@ -971,7 +1125,7 @@ if ('serviceWorker' in navigator) {
 (async function start() {
   while (!state.ready) {
     try { await refresh(); } catch (error) {
-      $('view').innerHTML = `<p class="loading">${esc(error.message)}</p>`;
+      $('view').innerHTML = `<p class="loading" role="status">${esc(error.message)} 3초 뒤 다시 시도합니다.</p>`;
       setOnline(false);
       await new Promise(done => setTimeout(done, 3000));
     }
