@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """SelahPlan 서버. 외부 패키지 없이 `python3 server.py`로 실행한다."""
+import hashlib
+import hmac
 import json
 import os
 import queue
@@ -7,13 +9,14 @@ import re
 import signal
 import sys
 import threading
+import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from app import proverbs
-from app.db import ConflictError, Database, NotFoundError, ValidationError, _date
+from app.db import EPHEMERAL_WARNING, ConflictError, Database, NotFoundError, ValidationError, _date
 from app.sse import Broker, format_event
 
 STATIC_ROOT = (Path(__file__).resolve().parent / "static").resolve()
@@ -25,10 +28,34 @@ CONTENT_TYPES = {
     ".js": "text/javascript; charset=utf-8",
     ".json": "application/manifest+json; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".txt": "text/plain; charset=utf-8",
 }
 STATIC_CDN_CACHE = "public, s-maxage=86400, stale-while-revalidate=604800"
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+ROBOTS_TAG = "noindex, nofollow"
+ACCESS_COOKIE = "jfp_access"
+ACCESS_MAX_AGE = 180 * 86400
+ACCESS_DENY_DELAY = 0.4
+
+
+def access_code():
+    """요청 시점의 팀 입장 코드. 비어 있으면 게이트를 쓰지 않는다."""
+    return (os.environ.get("TEAM_ACCESS_CODE") or "").strip()
+
+
+def access_token(code):
+    """쿠키에는 코드 원문 대신 코드에서 파생한 HMAC만 담는다. 코드가 바뀌면 기존 쿠키는 무효가 된다."""
+    return hmac.new(code.encode("utf-8"), b"jenfloxplan-access-v1", hashlib.sha256).hexdigest()
+
+
+def _same(a, b):
+    return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
+
+
+def storage_warning(db):
+    """임시 저장소(Vercel /tmp SQLite)를 쓰고 있으면 'ephemeral', 아니면 None."""
+    return "ephemeral" if getattr(db, "ephemeral", False) else None
 
 
 class HTTPError(Exception):
@@ -91,8 +118,14 @@ def api_bootstrap(ctx):
         # rev를 가장 먼저 읽는다: 이후 쓰기가 끼어들어도 다음 폴링에서 다시 받게 된다.
         rev = db.get_rev()
         day = proverbs.now_kst().date().isoformat()
+        warning = storage_warning(db)
         if ctx.query.get("rev") == str(rev) and ctx.query.get("day") == day:
-            return 200, {"changed": False, "rev": rev, "server_time": server_time()}
+            unchanged = {"changed": False, "rev": rev, "server_time": server_time()}
+            if access_code():
+                unchanged["access_required"] = True
+            if warning:
+                unchanged["storage_warning"] = warning
+            return 200, unchanged
         settings = db.get_settings()
         members = db.list_members()
         items = db.list_items()
@@ -102,7 +135,7 @@ def api_bootstrap(ctx):
         checkins = db.list_checkins(first, last)
     today_checkins = [c for c in checkins if c["target_date"] == day]
     today = today_response(db, settings=settings, checkins=today_checkins)
-    return 200, {
+    payload = {
         "members": members,
         "items": items,
         "devotional": today,
@@ -114,7 +147,11 @@ def api_bootstrap(ctx):
         "storage": db.backend,
         "rev": rev,
         "changed": True,
+        "access_required": bool(access_code()),
     }
+    if warning:
+        payload["storage_warning"] = warning
+    return 200, payload
 
 
 def api_list_members(ctx):
@@ -318,10 +355,19 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             raw = self._read_body()
             if url.path == "/healthz" and self.command in ("GET", "HEAD"):
-                self._send_json(200, {"ok": True, "storage": self._get_db().backend})
+                db = self._get_db()
+                health = {"ok": True, "storage": db.backend}
+                if storage_warning(db):
+                    health["ephemeral"] = True
+                    health["warning"] = EPHEMERAL_WARNING
+                self._send_json(200, health)
+            elif url.path == "/api/access":
+                self._serve_access(raw)
             elif url.path == "/api/events" and self.command == "GET":
+                self._require_access()
                 self._serve_events()
             elif url.path == "/api" or url.path.startswith("/api/"):
+                self._require_access()
                 self._serve_api(url, raw)
             elif self.command in ("GET", "HEAD"):
                 self._serve_static(url.path)
@@ -364,6 +410,56 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and urlsplit(origin).netloc.lower() != host:
             raise HTTPError(403, "다른 출처의 요청은 허용하지 않습니다.")
+
+    def _access_cookie(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == ACCESS_COOKIE:
+                return value.strip()
+        return None
+
+    def _require_access(self):
+        code = access_code()
+        if not code:
+            return
+        header = self.headers.get("X-Team-Code")
+        if header is not None and _same(header.strip(), code):
+            return
+        cookie = self._access_cookie()
+        if cookie and _same(cookie, access_token(code)):
+            return
+        raise HTTPError(401, "입장 코드가 필요합니다.")
+
+    def _secure_request(self):
+        if os.environ.get("VERCEL"):
+            return True
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+
+    def _serve_access(self, raw):
+        if self.command != "POST":
+            raise HTTPError(405, "지원하지 않는 요청 방식입니다.")
+        self._check_origin()
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, RecursionError):
+            raise HTTPError(400, "JSON 형식이 올바르지 않습니다.")
+        if not isinstance(body, dict):
+            raise HTTPError(400, "JSON 객체를 보내 주세요.")
+        code = access_code()
+        if not code:
+            self._send_json(200, {"ok": True, "required": False})
+            return
+        given = body.get("code")
+        if not isinstance(given, str) or not _same(given.strip(), code):
+            # 사람의 연속 오입력 속도만 늦춘다. 병렬 대입을 막는 기능은 아니다.
+            time.sleep(ACCESS_DENY_DELAY)
+            raise HTTPError(403, "입장 코드가 올바르지 않습니다.")
+        cookie = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax" % (
+            ACCESS_COOKIE, access_token(code), ACCESS_MAX_AGE)
+        if self._secure_request():
+            cookie += "; Secure"
+        self._send_json(200, {"ok": True, "required": True}, {"Set-Cookie": cookie})
 
     def _serve_api(self, url, raw):
         allowed = False
@@ -461,6 +557,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Robots-Tag", ROBOTS_TAG)
         for key, value in headers.items():
             self.send_header(key, value)
         if self.close_connection:

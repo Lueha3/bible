@@ -19,6 +19,7 @@ python3 server.py
 | `PORT` | `8787` | 포트 |
 | `SELAHPLAN_DB_PATH` | `data/selahplan.db` | SQLite DB 파일 |
 | `SELAHPLAN_NOW` | 없음 | 시험용 시작 시각(KST). 예: `2026-12-13T06:59:50` |
+| `TEAM_ACCESS_CODE` | 없음 | 설정하면 팀 입장 코드를 입력한 기기만 일정 API를 쓸 수 있습니다. 비워 두면 지금처럼 링크만으로 접속합니다. |
 
 예시 일정을 포함해 처음부터 다시 시작하려면 서버를 끄고 `data/selahplan.db*` 파일을 지우세요.
 
@@ -35,6 +36,7 @@ python3 server.py
    - **Deploy** 클릭 (약 1분 완료)
 3. **연결 확인**
    - 배포된 주소 뒤 `/healthz`를 열었을 때 `{"ok": true, "storage": "postgres"}`가 보이면 Neon DB 영구 저장 연동 완료입니다.
+   - `"storage": "sqlite"`와 `"ephemeral": true`가 보이면 `DATABASE_URL`이 빠진 상태입니다. 이때는 Vercel의 임시 `/tmp` SQLite에 저장되어 데이터가 사라질 수 있으며, 앱 상단에도 경고 배너가 표시됩니다.
    - 첫 접속 시 스키마와 예시 일정이 Neon에 자동 생성되며, Vercel 환경에서는 5초 자동 동기화로 팀원 화면이 함께 갱신됩니다.
 
 ### Render 원클릭 배포 (대안)
@@ -51,6 +53,17 @@ python3 server.py
 > - **Render 무료 플랜(Free)**은 15분간 접속이 없으면 절전 모드에 들어가 첫 접속에 20~30초 걸릴 수 있고, 서버 재시작/재배포 시 로컬 SQLite 파일이 초기화됩니다.
 > - 팀 일정을 재배포 후에도 영구 보존하려면 Render에서 **Persistent Disk**를 `/var/data`에 마운트하고 환경변수 `SELAHPLAN_DB_PATH=/var/data/selahplan.db`를 설정하세요. (Railway·Fly.io 볼륨 마운트도 동일)
 > - 로그인·비밀번호 없이 링크로 바로 편집할 수 있도록 설정되어 있으므로, 링크는 팀원에게만 공유하는 것을 권장합니다.
+
+## 팀 입장 코드 (`TEAM_ACCESS_CODE`, 선택)
+
+공개 링크가 퍼질 걱정이 있으면 환경변수 `TEAM_ACCESS_CODE`를 설정하세요(Vercel: Settings → Environment Variables).
+
+- **12자 이상의 무작위 코드**를 권장합니다. 예: `python3 -c "import secrets; print(secrets.token_urlsafe(12))"`
+- 처음 접속한 기기는 입장 코드를 한 번 입력하면 180일 동안 유지되는 `HttpOnly` 쿠키를 받습니다. 쿠키에는 코드 원문이 아니라 코드에서 파생한 HMAC만 담깁니다.
+- 코드를 바꾸면 기존 쿠키는 모두 무효가 되어 팀원 전원이 새 코드를 다시 입력해야 합니다.
+- 틀린 코드는 0.4초 늦게 응답하지만, 이는 사람의 연속 오입력을 늦출 뿐 **병렬 대입 공격을 막는 기능이 아닙니다.** 그래서 짧은 코드는 쓰지 마세요.
+- 화면·정적 파일(`/`, `/app.js` 등), `/robots.txt`, `/healthz`는 코드 없이 열리고, `/api/*`와 `/api/events`만 보호됩니다. 사이트는 `noindex`·`robots.txt`로 검색 노출도 막습니다.
+- **롤아웃 순서**: ① 팀원에게 코드를 먼저 안내 → ② 환경변수 설정 후 재배포 → ③ 각 팀원이 새로고침해 코드 입력. 보호 모드가 켜지면 앱은 기기에 저장해 두던 일정 스냅샷(빠른 첫 화면용 캐시)을 지우고 더 이상 저장하지 않습니다. 이미 받아 둔 서비스 워커 화면 파일에는 일정 데이터가 들어 있지 않습니다.
 
 ## 팀과 함께 쓰기 (같은 네트워크)
 

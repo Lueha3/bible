@@ -4,6 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>JenfloxPlan · 팀 워크스페이스</title>
 <meta name="description" content="팀 공유 일정·커트라인 플래너와 매일 07:00 잠언 알람">
+<meta name="robots" content="noindex, nofollow">
 <meta name="theme-color" content="#FFFFFF">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="manifest" href="/manifest.json">
@@ -12,6 +13,7 @@
 <script type="module" src="/app.js"></script>
 </head>
 <body>
+<div class="storage-warning" id="storageWarning" role="alert" hidden></div>
 <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute"><defs id="icons"></defs></svg>
 <div class="shell" id="shell">
 <div class="work">
@@ -69,6 +71,7 @@
 <dialog class="drawer" id="drawer" aria-labelledby="drawerTitle"></dialog>
 <dialog class="entry" id="entry" aria-labelledby="entryTitle"></dialog>
 <dialog class="entry settings" id="settings" aria-labelledby="settingsTitle"></dialog>
+<dialog class="entry" id="access" aria-labelledby="accessTitle"></dialog>
 <div id="banners" class="banners" role="alert"></div>
 <div id="toast" class="toast" role="status"></div>
 </body>

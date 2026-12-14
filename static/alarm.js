@@ -4,6 +4,11 @@
 const KST_OFFSET = 9 * 3600 * 1000;
 const DAY = 86400000;
 const ON_TIME_WINDOW_MIN = 2; // 백그라운드 탭의 타이머 지연까지 정시로 본다.
+// 서버 알람 목록 폴링 간격. 화면의 일정으로는 매초 직접 계산하므로 서버 조회는 보조 수단이다.
+const DUE_VISIBLE = 60000;
+const DUE_HIDDEN = 120000;
+const DUE_MAX = 300000; // 실패 시 지수 백오프 상한
+const DUE_RESUME_GAP = 15000; // 탭으로 돌아왔을 때 이보다 오래됐으면 바로 다시 조회
 
 const pad = n => String(n).padStart(2, '0');
 
@@ -176,14 +181,23 @@ export class AlarmEngine {
     this.candidateSource = null;
     this.candidateIds = new Set();
     this.candidateList = [];
+    this.started = false; // 서버로 검증되기 전(스냅샷 화면)에는 일정 알람을 울리지 않는다.
+    this.dueTimer = null;
+    this.duePolling = false;
+    this.dueFailures = 0;
+    this.lastDue = 0;
   }
 
   start() {
+    this.started = true;
     this.tick();
     setInterval(() => this.tick(), 1000);
     this.pollDue();
-    setInterval(() => this.pollDue(), 15000);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) this.tick(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      this.tick();
+      if (Date.now() - this.lastDue > DUE_RESUME_GAP) this.pollDue(); // duePolling이 중복 요청을 막는다.
+    });
     // 다른 탭이 먼저 울렸다면 이 탭은 소리 없이 같은 말씀을 띄운다.
     window.addEventListener('storage', event => {
       if (event.key === shownKey(kst().date) && event.newValue) this.h.onVerse({ mode: 'alarm', blocked: false });
@@ -255,8 +269,28 @@ export class AlarmEngine {
     if (devotional && kst(until).date === kst().date) this.ringVerse('snooze');
   }
 
+  dueDelay() {
+    const base = document.hidden ? DUE_HIDDEN : DUE_VISIBLE;
+    return this.dueFailures ? Math.min(DUE_MAX, base * 2 ** this.dueFailures) : base;
+  }
+
+  /** 이전 요청이 끝난 뒤에만 다음 조회를 예약한다(setTimeout 체인, 동시 요청 최대 1개). */
   async pollDue() {
-    try { this.serverDue = await this.h.fetchDue(); } catch { this.serverDue = []; }
+    if (this.duePolling) return;
+    this.duePolling = true;
+    clearTimeout(this.dueTimer);
+    try {
+      this.serverDue = await this.h.fetchDue();
+      this.dueFailures = 0;
+    } catch {
+      this.serverDue = [];
+      this.dueFailures++;
+    } finally {
+      this.lastDue = Date.now();
+      this.duePolling = false;
+      clearTimeout(this.dueTimer);
+      this.dueTimer = setTimeout(() => this.pollDue(), this.dueDelay());
+    }
     this.checkItems();
   }
 
@@ -287,6 +321,7 @@ export class AlarmEngine {
   }
 
   async checkItems() {
+    if (!this.started) return;
     const due = this.dueItems();
     const key = JSON.stringify(due.map(i => [i.id, i.updated_at]));
     if (key === this.bannerKey) return;

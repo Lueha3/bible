@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -12,6 +13,9 @@ from pathlib import Path
 from app import proverbs
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "selahplan.db"
+VERCEL_TMP_DB = Path("/tmp/selahplan.db")
+EPHEMERAL_WARNING = ("DATABASE_URL이 설정되지 않아 Vercel의 임시 저장소(/tmp SQLite)를 사용 중입니다. "
+                     "인스턴스가 바뀌면 데이터가 사라지므로 Neon 등 PostgreSQL의 DATABASE_URL을 설정하세요.")
 
 CATEGORIES = ("upload", "dev", "assignment", "proposal", "cutoff")
 STATUSES = ("todo", "in_progress", "review", "done")
@@ -586,6 +590,7 @@ class Database:
         self._write_lock = threading.Lock()
         self._tls = threading.local()
         self._seed = seed
+        self.ephemeral = False
         if pg_url:
             # 콜드스타트에서는 DB I/O를 하지 않는다. 첫 체크아웃 때 한 번만 확인한다.
             self.backend = "postgres"
@@ -601,8 +606,14 @@ class Database:
         else:
             self.backend = "sqlite"
             self._pg_url = None
-            default_path = Path("/tmp/selahplan.db") if os.environ.get("VERCEL") else DEFAULT_DB_PATH
-            self.path = Path(path or os.environ.get("SELAHPLAN_DB_PATH") or default_path)
+            on_vercel = bool(os.environ.get("VERCEL"))
+            env_path = os.environ.get("SELAHPLAN_DB_PATH")
+            default_path = VERCEL_TMP_DB if on_vercel else DEFAULT_DB_PATH
+            self.path = Path(path or env_path or default_path)
+            if on_vercel and not path and not env_path:
+                # 명시 경로가 없는 Vercel SQLite는 인스턴스마다 사라지는 /tmp에 저장된다.
+                self.ephemeral = True
+                print("[SelahPlan] 경고: " + EPHEMERAL_WARNING, file=sys.stderr, flush=True)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self._connect() as conn:
                 conn.execute("PRAGMA journal_mode=WAL")

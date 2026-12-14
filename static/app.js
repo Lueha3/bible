@@ -76,10 +76,11 @@ const sendingComments = new Map(); // item id → [{ key, body, failed }]
 let patchSeq = 0;
 let mutationEpoch = 0; // 쓰기 요청이 시작·끝날 때마다 증가 → 그 사이에 출발한 bootstrap 응답은 버린다
 let drawerOrigin;
+let validatedOnce = false; // 이번 실행에서 서버 응답으로 한 번이라도 검증됐는지
 
 // ---------- API ----------
 
-async function api(path, method = 'GET', body, { timeout = 0 } = {}) {
+async function api(path, method = 'GET', body, { timeout = 0, retried = false } = {}) {
   const write = method !== 'GET';
   if (write) mutationEpoch++;
   const controller = timeout && typeof AbortController === 'function' ? new AbortController() : null;
@@ -101,6 +102,12 @@ async function api(path, method = 'GET', body, { timeout = 0 } = {}) {
   } finally {
     clearTimeout(timer);
     if (write) mutationEpoch++;
+  }
+  if (response.status === 401 && !retried) {
+    // 입장 코드가 필요하다: 모든 요청이 같은 입력 창을 기다린 뒤 새 signal로 한 번만 다시 보낸다.
+    handleUnauthorized();
+    await requireAccess();
+    return api(path, method, body, { timeout, retried: true });
   }
   if (write && response.ok) noteWriteRev(response.headers.get('X-Sync-Rev'));
   if (!response.ok) {
@@ -189,7 +196,10 @@ function removeItem(id) {
 
 /** 전체 bootstrap 응답을 상태에 반영한다. fromSnapshot이면 시계는 맞추지 않는다. */
 function applyBootstrap(data, { fromSnapshot = false } = {}) {
-  if (!fromSnapshot) syncClock(data.server_time);
+  if (!fromSnapshot) {
+    syncClock(data.server_time);
+    setStorageWarning(data.storage_warning);
+  }
   const known = new Map(confirmedItems);
   const previousCounts = new Map(state.items.map(i => [i.id, i.comment_count]));
   confirmedItems.clear();
@@ -216,7 +226,7 @@ function applyBootstrap(data, { fromSnapshot = false } = {}) {
   if (!me()) state.memberId = data.members[0]?.id ?? null;
   if (state.itemId && !findItem(state.itemId) && !pendingDeletes.has(state.itemId)) removeItem(state.itemId);
   state.ready = true;
-  render();
+  renderSafely();
   syncDrawer();
   if (state.itemId && !commentCache.has(state.itemId)) loadComments(state.itemId);
 }
@@ -225,19 +235,46 @@ function applyBootstrap(data, { fromSnapshot = false } = {}) {
  * 서버와 맞춘다. conditional이면 rev·날짜가 같을 때 서버가 changed:false만 돌려주고 다시 그리지 않는다.
  * 요청 도중 로컬 쓰기가 있었으면 응답을 버리고 false를 돌려준다(호출한 쪽이 다시 요청).
  */
-async function refresh({ conditional = false, timeout = 0 } = {}) {
+async function refresh({ conditional = false, timeout = 0, snapshot = null } = {}) {
   const epoch = mutationEpoch;
-  const query = conditional && state.rev !== null && state.dataDay
-    ? `?rev=${encodeURIComponent(state.rev)}&day=${encodeURIComponent(state.dataDay)}` : '';
+  const checkRev = snapshot ? (Number.isInteger(snapshot.rev) ? snapshot.rev : null) : state.rev;
+  const checkDay = snapshot ? (snapshot.devotional?.date ?? null) : state.dataDay;
+  const query = conditional && checkRev !== null && checkDay
+    ? `?rev=${encodeURIComponent(checkRev)}&day=${encodeURIComponent(checkDay)}` : '';
   const data = await api(`/api/bootstrap${query}`, 'GET', undefined, { timeout });
+  if (typeof data.access_required === 'boolean') setAccessRequired(data.access_required);
   if (epoch !== mutationEpoch) return false;
   if (data.changed === false) {
+    if (snapshot && !state.ready && !accessProtected()) {
+      try { applyBootstrap(snapshot, { fromSnapshot: true }); } catch {
+        clearSnapshot();
+        confirmedItems.clear();
+        Object.assign(state, { ready: false, rev: null, dataDay: null });
+      }
+    }
     syncClock(data.server_time);
+    setStorageWarning(data.storage_warning);
+    // 응답을 기다리는 사이 화면을 비웠거나 rev를 버렸다면(입장 코드·복구) 전체를 다시 받게 한다.
+    if (!state.ready || state.rev === null) return false;
+    validatedOnce = true;
     return true;
   }
   applyBootstrap(data);
+  validatedOnce = true;
   saveSnapshot(data);
   return true;
+}
+
+// ---------- 저장소 경고 ----------
+
+function setStorageWarning(kind) {
+  const box = $('storageWarning');
+  if (!box) return;
+  const on = kind === 'ephemeral';
+  if (on && box.hidden) {
+    box.innerHTML = '<b>임시 저장소 사용 중</b> · 서버에 DATABASE_URL이 없어 일정이 언제든 사라질 수 있어요. 관리자에게 알려 주세요.';
+  }
+  box.hidden = !on;
 }
 
 // ---------- 스냅샷 (다음 실행 때 네트워크를 기다리지 않고 바로 그린다) ----------
@@ -245,9 +282,30 @@ async function refresh({ conditional = false, timeout = 0 } = {}) {
 const SNAPSHOT_CACHE = 'jenfloxplan-snapshot-v1';
 const SNAPSHOT_KEY = '/__snapshot__/bootstrap';
 
+const ACCESS_FLAG = 'jfp_access_required';
+const accessProtected = () => store.get(ACCESS_FLAG) === '1';
+let snapshotWiped = false;
+
+/** 보호 모드에서는 기기에 일정 스냅샷을 남기지 않는다. */
+async function clearSnapshot() {
+  snapshotWiped = true;
+  try {
+    if (typeof caches !== 'undefined') await caches.delete(SNAPSHOT_CACHE);
+  } catch { /* 저장소 사용 불가 */ }
+}
+
+function setAccessRequired(on) {
+  if (on) {
+    if (!accessProtected() || !snapshotWiped) clearSnapshot();
+    store.set(ACCESS_FLAG, '1');
+  } else {
+    store.remove(ACCESS_FLAG);
+  }
+}
+
 async function saveSnapshot(data) {
   try {
-    if (typeof caches === 'undefined') return;
+    if (typeof caches === 'undefined' || data.access_required || accessProtected()) return;
     const cache = await caches.open(SNAPSHOT_CACHE);
     await cache.put(SNAPSHOT_KEY, new Response(JSON.stringify({ v: 1, data }), {
       headers: { 'Content-Type': 'application/json' },
@@ -270,7 +328,17 @@ async function loadSnapshot() {
 }
 
 async function refreshDevotional() {
-  const [devotional, calendar] = await Promise.all([api('/api/devotional/today'), api('/api/devotional/calendar')]);
+  let devotional;
+  let calendar;
+  try {
+    [devotional, calendar] = await Promise.all([api('/api/devotional/today'), api('/api/devotional/calendar')]);
+  } catch (error) {
+    // 다음 동기화가 조건부 응답(changed:false)으로 넘어가지 않고 전체를 다시 받게 한다.
+    state.rev = null;
+    // 진행 중인 폴링은 끝날 때 rev가 비어 있음을 보고 300ms 뒤 다시 받는다(예약을 덮어쓰지 않게).
+    if (state.syncMode === 'poll' && !polling) schedulePoll(300);
+    throw error;
+  }
   Object.assign(state, { devotional, calendar, settings: devotional.settings });
   render();
 }
@@ -359,6 +427,25 @@ function renderClock() {
   if (label) label.textContent = left ? `다음 알람까지 ${left}` : state.settings.alarm_enabled ? '예정된 알람이 없습니다' : '알람이 꺼져 있습니다';
 }
 const kstNow = () => { const t = kst(); return Date.parse(`${t.date}T${t.time}:${t.seconds}+09:00`); };
+
+// 동기화로 다시 그리면 열려 있는 드롭다운이 닫히는 select들
+const RERENDERED_SELECT = 'select#member, select[data-filter]';
+const SELECT_HOLD = 10000;
+let selectTouchedAt = 0;
+let deferredRender = null;
+const selectHolding = () => Boolean(document.activeElement?.matches?.(RERENDERED_SELECT))
+  && Date.now() - selectTouchedAt < SELECT_HOLD;
+
+/** 방금 만진 select가 열려 있으면 다시 그리기를 잠시 미룬다(최대 SELECT_HOLD). */
+function renderSafely() {
+  if (selectHolding()) {
+    if (!deferredRender) deferredRender = setTimeout(() => { deferredRender = null; renderSafely(); }, 1000);
+    return;
+  }
+  clearTimeout(deferredRender);
+  deferredRender = null;
+  render();
+}
 
 function render() {
   if (!state.ready) return;
@@ -562,7 +649,10 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
     }
   }
   if (dialog.id === 'alarm') { state.reading = null; stopFlash(); }
+  // 입장 코드 창은 코드를 확인하기 전에는 닫히지 않는다(브라우저가 Esc로 강제로 닫은 경우 포함).
+  if (dialog.id === 'access' && accessResolve) queueMicrotask(() => { if (accessResolve) show(dialog); });
 }));
+$('access').addEventListener('cancel', event => event.preventDefault());
 
 let toastTimer;
 function notify(message, duration = 2600) {
@@ -996,6 +1086,60 @@ async function ackAlarm(id) {
   engine.checkItems();
 }
 
+// ---------- 팀 입장 코드 ----------
+
+let accessPromise = null;
+let accessResolve = null;
+
+/** 입장 코드가 확인될 때까지 기다린다. 동시에 401을 받은 요청들은 같은 Promise를 공유한다. */
+function requireAccess() {
+  if (!accessPromise) {
+    accessPromise = new Promise(resolve => { accessResolve = resolve; });
+    openAccess();
+  }
+  return accessPromise;
+}
+
+function grantAccess() {
+  const resolve = accessResolve;
+  accessResolve = null;
+  accessPromise = null;
+  if ($('access').open) $('access').close();
+  resolve?.();
+}
+
+/** 이 기기는 아직(또는 더 이상) 인가되지 않았다: 스냅샷을 지우고, 검증 전 화면이면 비운다. */
+function handleUnauthorized() {
+  setAccessRequired(true);
+  if (validatedOnce) return;
+  clearTimeout(deferredRender);
+  deferredRender = null;
+  confirmedItems.clear();
+  pendingPatches.clear();
+  commentCache.clear();
+  state.itemId = null;
+  Object.assign(state, {
+    ready: false, items: [], members: [], devotional: null, calendar: null, settings: null,
+    rev: null, dataDay: null, comments: [], reading: null,
+  });
+  for (const dialog of document.querySelectorAll('dialog[open]')) if (dialog.id !== 'access') dialog.close();
+  $('overview').hidden = true;
+  for (const id of ['memberAvatar', 'member', 'sideViews', 'categories', 'strip', 'tabs']) $(id).innerHTML = '';
+  $('memberName').textContent = '';
+  banners.innerHTML = '';
+  $('view').innerHTML = '<p class="loading" role="status">팀 입장 코드를 입력하면 일정을 불러옵니다.</p>';
+}
+
+function openAccess() {
+  const dialog = $('access');
+  dialog.classList.add('access');
+  dialog.innerHTML = `<h2 id="accessTitle">팀 입장 코드</h2><p>팀에서 받은 입장 코드를 입력해 주세요. 이 기기에서는 180일 동안 다시 묻지 않아요.</p>
+ <form id="accessForm"><input class="input" name="code" type="password" autocomplete="current-password" required maxlength="200" aria-label="팀 입장 코드" placeholder="입장 코드">
+ <p class="access-error" role="alert"></p><div class="actions"><button class="btn primary">입장</button></div></form>`;
+  show(dialog);
+  dialog.querySelector('input[name=code]').focus();
+}
+
 // ---------- 알람 엔진 연결 ----------
 
 let dayRetry;
@@ -1018,7 +1162,7 @@ const engine = new AlarmEngine({
   onVerse: openReading,
   onItems: renderBanners,
   onOpen: openTarget,
-  fetchDue: async () => (await api('/api/alarms/due')).alarms,
+  fetchDue: async () => (await api('/api/alarms/due', 'GET', undefined, { timeout: 8000 })).alarms,
 });
 
 // ---------- 실시간 동기화 ----------
@@ -1053,7 +1197,8 @@ async function pollTick() {
   clearTimeout(pollTimer);
   if (!syncStarted || polling || state.syncMode !== 'poll') return;
   if (document.hidden) return; // 탭으로 돌아오면 visibilitychange에서 바로 다시 시작한다.
-  if (document.activeElement?.matches?.('input, textarea, select')) { schedulePoll(); return; }
+  // 다시 그리면 닫히는 select를 방금 열었을 때만 잠시 미룬다(최대 SELECT_HOLD, 그 밖의 입력 중에는 계속 동기화).
+  if (selectHolding()) { schedulePoll(1000); return; }
   polling = true;
   let stale = false;
   try {
@@ -1077,39 +1222,67 @@ function startPolling() {
   schedulePoll();
 }
 
-function noteActivity() {
+function noteActivity(event) {
+  if (event?.target?.closest?.('select')?.matches?.(RERENDERED_SELECT)) selectTouchedAt = Date.now();
   const wasIdle = Date.now() - lastActivity > IDLE_AFTER;
   lastActivity = Date.now();
   if (wasIdle && state.ready) pollTick();
 }
 for (const name of ['pointerdown', 'keydown']) document.addEventListener(name, noteActivity, { passive: true, capture: true });
 
+let reconnectTimer;
+
+function scheduleReconnect(delay = 3000) {
+  clearTimeout(reconnectTimer);
+  if (state.syncMode !== 'poll') reconnectTimer = setTimeout(reconnect, delay);
+}
+
+/** 끊긴 SSE를 닫고, 인증·데이터를 bootstrap 한 번으로 확인한 뒤 다시 연결한다. */
+async function reconnect() {
+  clearTimeout(reconnectTimer);
+  source?.close();
+  source = null;
+  if (state.syncMode === 'poll') { startPolling(); return; }
+  try {
+    // 401이면 api()가 입장 코드를 받은 뒤 한 번 다시 시도한다.
+    await refresh({ conditional: true, timeout: 8000 });
+  } catch {
+    setOnline(false);
+    scheduleReconnect();
+    return;
+  }
+  if (state.syncMode === 'poll') { startPolling(); return; }
+  connect();
+}
+
 function connect() {
   syncStarted = true;
+  clearTimeout(reconnectTimer);
   if (state.syncMode === 'poll') {
     startPolling();
     return;
   }
   source?.close();
-  source = new EventSource('/api/events');
+  const stream = new EventSource('/api/events');
+  source = stream;
   lastSignal = Date.now();
-  const on = (name, handler) => source.addEventListener(name, event => {
+  const on = (name, handler) => stream.addEventListener(name, event => {
     lastSignal = Date.now();
     handler(JSON.parse(event.data));
   });
-  const itemChanged = ({ item }) => { upsertItem(item); render(); syncDrawer(); engine.checkItems(); };
+  const itemChanged = ({ item }) => { upsertItem(item); renderSafely(); syncDrawer(); engine.checkItems(); };
 
   // 연결될 때마다 전체를 다시 읽어 끊긴 동안의 변경을 채운다.
-  on('connected', data => { syncClock(data.server_time); setOnline(true); refresh().catch(() => {}); });
+  on('connected', data => { syncClock(data.server_time); setOnline(true); refresh({ conditional: true }).catch(() => {}); });
   on('mode', data => { if (data.sync_mode === 'poll') { state.syncMode = 'poll'; startPolling(); } });
   on('heartbeat', data => syncClock(data.server_time));
   on('item_created', itemChanged);
   on('item_updated', itemChanged);
-  on('item_deleted', ({ id }) => { removeItem(id); render(); engine.checkItems(); });
+  on('item_deleted', ({ id }) => { removeItem(id); renderSafely(); engine.checkItems(); });
   on('comment_created', ({ comment }) => addComment(comment));
   on('member_created', ({ member: added }) => {
     if (!member(added.id)) state.members.push(added);
-    render();
+    renderSafely();
     syncDrawer();
   });
   on('settings_updated', ({ settings }) => { applySettings(settings); attempt(refreshDevotional); });
@@ -1117,9 +1290,11 @@ function connect() {
     await attempt(refreshDevotional);
     renderReadingPeople();
   });
-  source.onerror = () => {
+  stream.onerror = () => {
+    if (source !== stream || state.syncMode === 'poll') return; // 이미 교체됐거나 폴링으로 바뀐 연결
     setOnline(false);
-    if (source.readyState === EventSource.CLOSED) setTimeout(connect, 3000);
+    // 401 등으로 닫히면 브라우저가 다시 잇지 않으므로 bootstrap으로 인증을 확인한 뒤 다시 연결한다.
+    if (stream.readyState === EventSource.CLOSED) scheduleReconnect();
   };
 }
 
@@ -1130,7 +1305,7 @@ document.addEventListener('visibilitychange', () => {
 // 절전에서 깨어나는 등 조용히 끊긴 연결은 20초 heartbeat가 멈춘 것으로 찾아낸다.
 setInterval(() => {
   if (state.syncMode === 'poll') return;
-  if (source?.readyState === EventSource.OPEN && Date.now() - lastSignal > 50000) { setOnline(false); connect(); }
+  if (source?.readyState === EventSource.OPEN && Date.now() - lastSignal > 50000) { setOnline(false); reconnect(); }
 }, 10000);
 
 function applySettings(settings) {
@@ -1186,7 +1361,7 @@ const actions = {
 document.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) {
-    if (event.target instanceof HTMLDialogElement) {
+    if (event.target instanceof HTMLDialogElement && event.target.id !== 'access') {
       const r = event.target.getBoundingClientRect();
       if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) event.target.close();
     }
@@ -1241,6 +1416,7 @@ document.addEventListener('click', event => {
 
 document.addEventListener('change', event => {
   const field = event.target;
+  if (field.matches?.(RERENDERED_SELECT)) selectTouchedAt = 0; // 고른 뒤에는 동기화를 바로 다시 허용한다.
   const d = field.dataset;
   if (field.id === 'member') {
     if (field.value === 'add') { field.value = state.memberId; openMemberForm(); return; }
@@ -1257,6 +1433,29 @@ document.addEventListener('change', event => {
 });
 
 const forms = {
+  // 401 재귀를 피하려고 api()를 거치지 않는다. 화면이 준비되지 않았어도(state.ready === false) 제출된다.
+  async accessForm(form, data) {
+    const error = form.querySelector('.access-error');
+    error.textContent = '';
+    let response;
+    try {
+      response = await fetch('/api/access', {
+        method: 'POST', cache: 'no-store', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: data.code || '' }),
+      });
+    } catch {
+      error.textContent = '서버에 연결할 수 없습니다. 잠시 뒤 다시 시도해 주세요.';
+      return;
+    }
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      error.textContent = result.error || '입장 코드를 확인하지 못했습니다.';
+      form.elements.code.select();
+      return;
+    }
+    grantAccess();
+  },
   async commentForm(form, data) {
     if (!data.body.trim() || !state.itemId) return;
     form.reset();
@@ -1313,7 +1512,7 @@ document.addEventListener('submit', async event => {
   if (form.dataset.busy) return; // 두 번 눌러 중복 저장되는 것을 막는다.
   form.dataset.busy = '1';
   // 서버 응답으로 확정하는 폼은 제출 버튼에 바로 '저장 중…'을 보여 준다.
-  const submit = ['entryForm', 'memberForm', 'settingsForm'].includes(form.id) && form.querySelector('.actions .btn.primary');
+  const submit = ['entryForm', 'memberForm', 'settingsForm', 'accessForm'].includes(form.id) && form.querySelector('.actions .btn.primary');
   const label = submit && submit.innerHTML;
   if (submit) { submit.disabled = true; submit.textContent = '저장 중…'; }
   try { await forms[form.id](form, Object.fromEntries(new FormData(form))); } finally {
@@ -1362,18 +1561,16 @@ if ('serviceWorker' in navigator) {
 }
 
 (async function start() {
-  // 1) 지난번 스냅샷이 있으면 네트워크를 기다리지 않고 바로 그린다.
-  const snapshot = await loadSnapshot();
-  if (snapshot && !state.ready) {
-    try { applyBootstrap(snapshot, { fromSnapshot: true }); } catch {
-      confirmedItems.clear();
-      Object.assign(state, { ready: false, rev: null, dataDay: null });
-    }
-  }
-  // 2) 네트워크로 검증한다. 스냅샷과 같으면 서버는 changed:false만 돌려준다.
+  // 1) 스냅샷은 서버 인증 확인 전에는 화면에 그리지 않는다(보호 모드 전환 시 선노출 방지).
+  let snapshot = null;
+  if (accessProtected()) clearSnapshot(); else snapshot = await loadSnapshot();
+  // 2) 서버에 인증·최신 여부를 먼저 검증한다. 스냅샷과 같으면 changed:false(58B) 직후 스냅샷으로 즉시 렌더한다.
   let validated = false;
   while (!validated) {
-    try { validated = await refresh({ conditional: state.ready }); } catch (error) {
+    try {
+      const candidate = accessProtected() ? null : snapshot;
+      validated = await refresh({ conditional: Boolean(candidate), snapshot: candidate });
+    } catch (error) {
       if (!state.ready) $('view').innerHTML = `<p class="loading" role="status">${esc(error.message)} 3초 뒤 다시 시도합니다.</p>`;
       setOnline(false);
       await new Promise(done => setTimeout(done, 3000));

@@ -1074,3 +1074,21 @@ textarea.input { resize: vertical; min-height: 82px; }
 .swatches input:focus-visible + .avatar { outline: 2px solid var(--focus); outline-offset: 2px; }
 .alarmstate[data-on=false] { color: var(--muted); }
 .alarmstate[data-on=false] #alarmLabel { text-decoration: line-through; }
+
+/* 저장소 경고 (Vercel DATABASE_URL 누락 시 /tmp 임시 저장) */
+.storage-warning {
+  position: sticky; top: 0; z-index: 50;
+  padding: 6px var(--pad);
+  background: var(--cutoff-tint); color: var(--ink);
+  border-bottom: 1px solid var(--cutoff);
+  font-size: 12.5px; line-height: 1.45; text-align: center;
+}
+.storage-warning[hidden] { display: none; }
+.storage-warning b { color: var(--cutoff); font-weight: 700; }
+
+/* 팀 입장 코드 */
+.entry.access { width: 380px; }
+.entry.access p { color: var(--muted); margin: 4px 0 14px; }
+.entry.access .access-error { color: var(--cutoff); min-height: 1.5em; margin: 8px 0 0; font-size: 13px; }
+/* 코드 확인 전에는 뒤의 일정 화면이 비치지 않게 가린다. */
+#access::backdrop { background: #FFFFFF; }

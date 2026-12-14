@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ["SELAHPLAN_QUIET"] = "1"
 os.environ.pop("SELAHPLAN_NOW", None)
+os.environ.pop("TEAM_ACCESS_CODE", None)
 
 import server  # noqa: E402
 from app import proverbs  # noqa: E402
@@ -860,6 +861,236 @@ class PgPoolTest(unittest.TestCase):
         self.assertEqual(len(self.server.connections), 1)
         self.assertEqual(db._pool.idle_count, 1)
         self.assertTrue(self.server.connections[0].autocommit)
+
+
+class EphemeralStorageTest(unittest.TestCase):
+    """Vercel에서 DATABASE_URL이 빠지면 /tmp SQLite를 임시 저장소로 표시하고 경고한다."""
+
+    NO_DB_ENV = ("DATABASE_URL", "POSTGRES_URL", "NEON_DATABASE_URL", "SELAHPLAN_DB_PATH")
+
+    def setUp(self):
+        from app import db as db_mod
+        self.db_mod = db_mod
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = {k: v for k, v in os.environ.items() if k not in self.NO_DB_ENV}
+        env["VERCEL"] = "1"
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tmp_db = mock.patch.object(db_mod, "VERCEL_TMP_DB", Path(self.tmp.name) / "tmp-selahplan.db")
+        tmp_db.start()
+        self.addCleanup(tmp_db.stop)
+
+    def make_default(self):
+        stderr = mock.patch("sys.stderr", new_callable=__import__("io").StringIO)
+        captured = stderr.start()
+        self.addCleanup(stderr.stop)
+        database = Database()
+        return database, captured.getvalue()
+
+    def test_missing_database_url_is_ephemeral_with_stderr_warning(self):
+        database, err = self.make_default()
+        self.assertTrue(database.ephemeral)
+        self.assertEqual(database.backend, "sqlite")
+        self.assertEqual(database.path, self.db_mod.VERCEL_TMP_DB)
+        self.assertIn("DATABASE_URL", err)
+        self.assertEqual(server.storage_warning(database), "ephemeral")
+
+    def test_explicit_path_and_env_path_are_not_ephemeral(self):
+        explicit = Database(Path(self.tmp.name) / "explicit.db")
+        self.assertFalse(explicit.ephemeral)
+        with mock.patch.dict(os.environ, {"SELAHPLAN_DB_PATH": str(Path(self.tmp.name) / "env.db")}):
+            self.assertFalse(Database().ephemeral)
+        self.assertIsNone(server.storage_warning(explicit))
+
+    def test_not_ephemeral_outside_vercel(self):
+        with mock.patch.dict(os.environ, {"SELAHPLAN_DB_PATH": str(Path(self.tmp.name) / "local.db")}):
+            os.environ.pop("VERCEL")
+            self.assertFalse(Database().ephemeral)
+
+    def test_postgres_url_is_not_ephemeral(self):
+        import types
+        fake = ("psycopg2", types.SimpleNamespace(), None)
+        with mock.patch.object(self.db_mod, "_load_pg_driver", lambda: fake), \
+                mock.patch.dict(os.environ, {"DATABASE_URL": "postgresql://u:p@host/db"}):
+            database = Database()
+        self.assertEqual(database.backend, "postgres")
+        self.assertFalse(database.ephemeral)
+
+    def serve(self, database):
+        srv = server.SelahPlanServer(("127.0.0.1", 0), database, heartbeat=0.2)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+
+        def stop():
+            srv.shutdown()
+            srv.server_close()
+            thread.join()
+        self.addCleanup(stop)
+
+        def get(path):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+            try:
+                conn.request("GET", path)
+                res = conn.getresponse()
+                return res.status, json.loads(res.read())
+            finally:
+                conn.close()
+        return get
+
+    def test_healthz_and_bootstrap_report_warning(self):
+        database, _ = self.make_default()
+        get = self.serve(database)
+        status, health = get("/healthz")
+        self.assertEqual(status, 200)
+        self.assertEqual(health["ok"], True)
+        self.assertEqual(health["storage"], "sqlite")
+        self.assertIs(health["ephemeral"], True)
+        self.assertEqual(health["warning"], self.db_mod.EPHEMERAL_WARNING)
+        status, boot = get("/api/bootstrap")
+        self.assertEqual(status, 200)
+        self.assertEqual(boot["storage_warning"], "ephemeral")
+        status, same = get("/api/bootstrap?rev=%d&day=%s" % (boot["rev"], boot["devotional"]["date"]))
+        self.assertEqual(status, 200)
+        self.assertIs(same["changed"], False)
+        self.assertEqual(same["storage_warning"], "ephemeral")
+
+    def test_no_warning_keys_for_durable_storage(self):
+        get = self.serve(Database(Path(self.tmp.name) / "durable.db"))
+        self.assertEqual(get("/healthz"), (200, {"ok": True, "storage": "sqlite"}))
+        _, boot = get("/api/bootstrap")
+        self.assertNotIn("storage_warning", boot)
+        _, same = get("/api/bootstrap?rev=%d&day=%s" % (boot["rev"], boot["devotional"]["date"]))
+        self.assertIs(same["changed"], False)
+        self.assertNotIn("storage_warning", same)
+
+
+class RobotsTest(ServerCase):
+    def test_robots_txt_disallows_everything(self):
+        status, body, headers = self.raw("GET", "/robots.txt")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/plain"))
+        self.assertIn("Disallow: /", body.decode())
+        self.assertIn("User-agent: *", body.decode())
+
+    def test_index_is_noindex_and_headers_carry_robots_tag(self):
+        status, body, headers = self.raw("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'<meta name="robots" content="noindex, nofollow">', body)
+        self.assertEqual(headers["X-Robots-Tag"], "noindex, nofollow")
+        for path in ("/api/items", "/healthz", "/robots.txt"):
+            self.assertEqual(self.raw("GET", path)[2]["X-Robots-Tag"], "noindex, nofollow", path)
+
+
+class AccessGateTest(ServerCase):
+    CODE = "team-code-1234567"
+
+    def enable(self, code=CODE):
+        patcher = mock.patch.dict(os.environ, {"TEAM_ACCESS_CODE": code})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def login(self, code=CODE, headers=None):
+        body = json.dumps({"code": code}).encode()
+        return self.raw("POST", "/api/access", body, {"Content-Type": "application/json", **(headers or {})})
+
+    def cookie_from(self, headers):
+        raw = headers["Set-Cookie"]
+        return raw.split(";", 1)[0]
+
+    def test_gate_off_keeps_existing_behavior(self):
+        self.assertEqual(self.raw("GET", "/api/items")[0], 200)
+        boot = self.api("GET", "/api/bootstrap")
+        self.assertIs(boot["access_required"], False)
+        status, body, headers = self.login("anything")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "required": False})
+        self.assertIsNone(headers["Set-Cookie"])
+        self.api("POST", "/api/members", {"name": "게이트없음"}, 201)
+
+    def test_unauthenticated_api_is_401(self):
+        self.enable()
+        for method, path in (("GET", "/api/bootstrap"), ("GET", "/api/items"), ("GET", "/api/events")):
+            status, body, _ = self.raw(method, path)
+            self.assertEqual(status, 401, path)
+            self.assertEqual(json.loads(body)["error"], "입장 코드가 필요합니다.")
+        body = json.dumps({"name": "침입자"}).encode()
+        self.assertEqual(self.raw("POST", "/api/members", body, {"Content-Type": "application/json"})[0], 401)
+        self.assertFalse(any(m["name"] == "침입자" for m in self.db.list_members()))
+
+    def test_public_paths_stay_open(self):
+        self.enable()
+        for path in ("/", "/app.js", "/robots.txt", "/healthz"):
+            self.assertEqual(self.raw("GET", path)[0], 200, path)
+
+    def test_wrong_code_bad_type_and_cross_origin_are_rejected(self):
+        self.enable()
+        with mock.patch.object(server.time, "sleep") as sleep:
+            status, _, headers = self.login("wrong-code")
+            self.assertEqual(status, 403)
+            self.assertIsNone(headers["Set-Cookie"])
+            sleep.assert_called_once_with(0.4)
+            body = json.dumps({"code": 12345}).encode()
+            self.assertEqual(self.raw("POST", "/api/access", body, {"Content-Type": "application/json"})[0], 403)
+        self.assertEqual(self.raw("POST", "/api/access", b"{oops", {"Content-Type": "application/json"})[0], 400)
+        status, _, headers = self.login(headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertIsNone(headers["Set-Cookie"])
+        self.assertEqual(self.raw("GET", "/api/access")[0], 405)
+
+    def test_cookie_issued_and_accepted(self):
+        self.enable()
+        status, body, headers = self.login()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "required": True})
+        cookie = headers["Set-Cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertIn("Path=/", cookie)
+        self.assertIn("Max-Age=%d" % (180 * 86400), cookie)
+        self.assertNotIn(self.CODE, cookie)
+        self.assertNotIn("Secure", cookie)
+        pair = self.cookie_from(headers)
+        self.assertTrue(pair.startswith("jfp_access="))
+        status, body, _ = self.raw("GET", "/api/bootstrap", headers={"Cookie": "other=1; " + pair})
+        self.assertEqual(status, 200)
+        self.assertIs(json.loads(body)["access_required"], True)
+        body = json.dumps({"name": "쿠키팀원"}).encode()
+        status, _, _ = self.raw("POST", "/api/members", body, {"Content-Type": "application/json", "Cookie": pair})
+        self.assertEqual(status, 201)
+
+    def test_secure_cookie_on_vercel_or_https(self):
+        self.enable()
+        with mock.patch.dict(os.environ, {"VERCEL": "1"}):
+            self.assertIn("; Secure", self.login()[2]["Set-Cookie"])
+        self.assertIn("; Secure", self.login(headers={"X-Forwarded-Proto": "https"})[2]["Set-Cookie"])
+
+    def test_team_code_header_passes(self):
+        self.enable()
+        self.assertEqual(self.raw("GET", "/api/items", headers={"X-Team-Code": self.CODE})[0], 200)
+        self.assertEqual(self.raw("GET", "/api/items", headers={"X-Team-Code": "nope"})[0], 401)
+        self.assertEqual(self.raw("GET", "/api/items", headers={"Cookie": "jfp_access=forged"})[0], 401)
+
+    def test_events_with_cookie_streams(self):
+        self.enable()
+        pair = self.cookie_from(self.login()[2])
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/events", headers={"Cookie": pair})
+        res = conn.getresponse()
+        self.assertEqual(res.status, 200)
+        self.assertTrue(res.headers["Content-Type"].startswith("text/event-stream"))
+
+    def test_changing_code_invalidates_old_cookie(self):
+        self.enable()
+        pair = self.cookie_from(self.login()[2])
+        self.assertEqual(self.raw("GET", "/api/items", headers={"Cookie": pair})[0], 200)
+        with mock.patch.dict(os.environ, {"TEAM_ACCESS_CODE": "brand-new-code-9876"}):
+            self.assertEqual(self.raw("GET", "/api/items", headers={"Cookie": pair})[0], 401)
+            fresh = self.cookie_from(self.login("brand-new-code-9876")[2])
+            self.assertNotEqual(fresh, pair)
+            self.assertEqual(self.raw("GET", "/api/items", headers={"Cookie": fresh})[0], 200)
 
 
 if __name__ == "__main__":
