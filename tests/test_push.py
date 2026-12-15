@@ -167,7 +167,7 @@ class IconTest(unittest.TestCase):
         self.assertEqual(icons["/icon-maskable-512.png"]["purpose"], "maskable")
         self.assertEqual({icons[s]["purpose"] for s in ("/icon.svg", "/icon-192.png", "/icon-512.png")}, {"any"})
         sw = (STATIC / "sw.js").read_text()
-        self.assertIn("const CACHE = 'jenfloxplan-v12';", sw)
+        self.assertIn("const CACHE = 'jenfloxplan-v13';", sw)
         self.assertIn("'/push.js'", sw)
         for needle in ("addEventListener('push'", "showNotification(title", "icon: '/icon-192.png'",
                        "badge: '/icon-192.png'", "'pushsubscriptionchange'", "/?alarm=verse"):
@@ -224,7 +224,13 @@ class IconTest(unittest.TestCase):
         self.assertIn('data-action="day-sticker"', app)
         self.assertNotIn("showModal", app[app.index("function toggleCommentPicker"):app.index("function pickCommentSticker")])
         self.assertIn("container: daycell / inline-size;", css)
-        self.assertIn("@container daycell (width < 51px)", css)
+        self.assertNotIn("@container daycell (width < 51px)", css)
+        self.assertIn("stickerImg(sticker, 'day-sticker', 44) : ''}</div>`", app)
+        self.assertIn("stickerImg(sticker, 'm-day-sticker', 40) : ''}</button>`", app)
+        self.assertIn("--stk: clamp(32px, 10.25vw, 40px);", css)
+        self.assertIn(".m-day.stk { height: calc(var(--base) + var(--stk) + 6px); }", css)
+        agenda = app[app.index("function mobileAgenda"):app.index("function mobileRow")]
+        self.assertEqual(agenda.count('data-new-date='), 1)
         self.assertIn("max-height: min(320px, 45dvh)", css)
         daycell_rules = re.findall(r"\.daycell\s*\{([^}]*)\}", css)
         self.assertFalse(any("contain:" in rule or "overflow" in rule for rule in daycell_rules))

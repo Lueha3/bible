@@ -887,7 +887,7 @@ function filterControls() {
  <select data-filter="assignee" aria-label="담당자 필터">${options([['', '모든 담당자'], ...state.members.map(m => [m.id, m.name]), ['none', '미지정']], state.assignee)}</select>`;
 }
 
-/** 모바일 달력의 배치(같은 달·주·접힘인지)와, 스티커가 있는 주의 모양(칸 높이가 20px 늘어나는 주). */
+/** 모바일 달력의 배치(같은 달·주·접힘인지)와, 스티커가 있는 주의 모양(칸 아래에 스티커 자리가 늘어나는 주). */
 function mobileCalendarRange() {
   if (state.calWeek) return { start: addDays(state.selectedDate, -utc(state.selectedDate).getUTCDay()), length: 7 };
   const first = new Date(Date.UTC(state.year, state.month, 1));
@@ -971,7 +971,7 @@ function mobileCalendarView(list) {
   const week = state.calWeek;
   const { start, length } = mobileCalendarRange();
   const weeks = Array.from({ length: length / 7 }, (_, w) => rangeWeek(sorted, addDays(start, w * 7)));
-  // 스티커가 하나라도 있는 주는 7칸 모두 위쪽에 스티커 자리(20px)를 둔다.
+  // 스티커가 하나라도 있는 주는 7칸 모두 아래쪽에 스티커 자리(--stk + 6px, 최대 46px)를 둔다. 날짜 원은 모든 주에서 위 4px에 고정.
   const stickered = stickerWeeks(start, length);
   const cells = Array.from({ length }, (_, n) => {
     const key = addDays(start, n);
@@ -994,8 +994,8 @@ function mobileCalendarView(list) {
     const shown = crowded ? singles.slice(0, 2) : singles;
     const extra = hidden + singles.length - shown.length;
     const mark = i => (isOpen(i) ? `<i class="dot ${i.category}"></i>` : `<span class="m-tick ${i.category}">${icon('check')}</span>`);
-    // 355px 이하에서 +10 이상이면 점을 하나로 줄인다(넓은 화면용·좁은 화면용 +N을 함께 두고 CSS가 고른다).
-    const tight = shown.length === 2 && extra >= 10;
+    // 355px 이하에서 +100 이상이면 점을 하나로 줄인다(넓은 화면용·좁은 화면용 +N을 함께 두고 CSS가 고른다).
+    const tight = shown.length === 2 && extra >= 100;
     const marks = shown.map(mark).join('')
       + (extra ? `<span class="m-more${tight ? ' m-wide' : ''}">+${extra}</span>` : '')
       + (tight ? `<span class="m-more m-narrow">+${extra + 1}</span>` : '');
@@ -1003,7 +1003,7 @@ function mobileCalendarView(list) {
     const sticker = shownSticker(key);
     const classes = ['m-day', L ? `lanes-${L}` : '', stickered[Math.floor(n / 7)] ? 'stk' : '', date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
     const stickerText = sticker ? `, 스티커 ${stickerLabel(sticker)}` : '';
-    return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}${esc(stickerText)}, 일정 ${items.length}건, 완료 ${done}건">${sticker ? stickerImg(sticker, 'm-day-sticker', 18) : ''}<span class="m-num">${date.getUTCDate()}</span>${lanes}<span class="m-marks${tight ? ' m-tight' : ''}" aria-hidden="true">${marks}</span></button>`;
+    return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}${esc(stickerText)}, 일정 ${items.length}건, 완료 ${done}건"><span class="m-num">${date.getUTCDate()}</span>${lanes}<span class="m-marks${tight ? ' m-tight' : ''}" aria-hidden="true">${marks}</span>${sticker ? stickerImg(sticker, 'm-day-sticker', 40) : ''}</button>`;
   }).join('');
   const step = week ? 'week' : 'month';
   const nav = n => `<button class="iconbtn m-nav" data-${step}="${n}" aria-label="${n < 0 ? '이전' : '다음'} ${week ? '주' : '달'}">${icon(n < 0 ? 'left' : 'right')}</button>`;
@@ -1020,10 +1020,12 @@ function mobileAgenda(items) {
   const clear = active ? `<div class="m-chips"><button class="m-clear" data-action="reset"><span>${state.category ? `${esc(categories[state.category])} · ` : ''}필터 해제 ×</span></button></div>` : '';
   const groups = [...new Set(items.map(i => i.category))].map(category => `<section class="m-group ${category}" aria-label="${categories[category]}"><h3 class="m-cat"><i class="dot"></i>${categories[category]}</h3>${items.filter(i => i.category === category).map(mobileRow).join('')}</section>`).join('');
   const hasItems = state.items.some(i => itemCoversDate(i, key));
+  // 추가 버튼은 일정 0건·1건 이상·필터 0건 모두 정확히 하나만 보인다.
+  const add = `<button type="button" class="m-link" data-new-date="${key}">+ 이 날 일정 추가</button>`;
   // 스티커 버튼은 aria-live 영역 밖에 둔다(다시 그릴 때마다 버튼 이름을 반복해 읽지 않게).
   return `<div class="m-agenda-head"><div class="m-agenda-live" aria-live="polite"><div class="flex"><h2 id="feedDate" tabindex="-1">${dayLabel(key)}</h2>${key === today() ? '<span class="m-tag">오늘</span>' : ''}</div>
  <div class="m-progress"><i class="m-ring" style="--p:${Math.round(done / (items.length || 1) * 100)}%"></i>완료 ${done}/${items.length}</div></div>${stickerTrigger(key)}</div>${clear}
- ${groups || `<div class="empty m-empty"><p>${hasItems ? '필터에 맞는 일정이 없습니다.' : '이 날의 일정이 없습니다.'}</p><button class="m-link" data-new-date="${key}">+ 이 날 일정 추가</button></div>`}`;
+ ${groups ? `${groups}<div class="m-agenda-add">${add}</div>` : `<div class="empty m-empty"><p>${hasItems ? '필터에 맞는 일정이 없습니다.' : '이 날의 일정이 없습니다.'}</p>${add}</div>`}`;
 }
 
 function mobileRow(i) {
@@ -1183,7 +1185,7 @@ function calendarView(list) {
       const more = hidden ? `<button class="calmore" data-select-date="${key}" data-slot="more">+${hidden}개 더보기</button>` : '';
       const sticker = shownSticker(key);
       const dayName = esc(sticker ? `${key}, 스티커 ${stickerLabel(sticker)}` : key);
-      return `<div class="daycell ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${dayName}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${sticker ? stickerImg(sticker, 'day-sticker', 24) : ''}${slots}${chips}${more}</div>`;
+      return `<div class="daycell ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${dayName}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${slots}${chips}${more}${sticker ? stickerImg(sticker, 'day-sticker', 44) : ''}</div>`;
     }).join('');
     // 보이는 막대: 주 단위 7열 오버레이. 클릭은 위 투명 버튼이 받는다.
     const bars = week.segments.filter(s => s.lane < RANGE_LANES).map(s => {
