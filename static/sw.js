@@ -1,7 +1,7 @@
 'use strict';
 // 화면 파일은 캐시에서 즉시 응답하고, 페이지를 열 때마다 백그라운드에서 전체를 새로 받아
 // 모두 성공했을 때만 한꺼번에 교체한다. API는 절대 캐시하지 않는다.
-const CACHE = 'jenfloxplan-v9';
+const CACHE = 'jenfloxplan-v10';
 const KEEP_PREFIX = 'jenfloxplan-snapshot-'; // app.js의 bootstrap 스냅샷 캐시
 const SHELL = ['/', '/styles.css', '/app.js', '/alarm.js', '/push.js', '/manifest.json', '/icon.svg'];
 const REFRESH_GAP = 30000;

@@ -153,13 +153,39 @@ const itemCoversDate = (item, key) => isRange(item)
   : item.due_date === key;
 const itemDates = item => `${isRange(item) ? `${shortDate(item.start_date)}~` : ''}${shortDate(item.due_date)}`;
 const feedTime = item => `${isRange(item) ? `${itemDates(item)} · ` : ''}${item.due_time}`;
+const rangeLabel = item => `${shortDate(item.start_date)} ~ ${shortDate(item.due_date)}`;
 
-function calendarRangeClasses(ranges, key) {
-  const covering = ranges.filter(item => itemCoversDate(item, key));
-  if (!covering.length) return '';
-  const starts = covering.every(item => item.start_date === key);
-  const ends = covering.every(item => item.due_date === key);
-  return `in-range${starts ? ' range-start' : ''}${ends ? ' range-end' : ''}`;
+/**
+ * 선택한 날짜에 걸친 기간 일정들의 합집합 구간. 모든 구간이 선택일을 포함하므로
+ * 합집합은 항상 하나로 이어진 구간이다. 기간 일정이 없으면 null(밴드 숨김).
+ */
+function selectedSpan(items) {
+  const key = state.selectedDate;
+  const covering = items.filter(i => isRange(i) && itemCoversDate(i, key));
+  if (!covering.length) return null;
+  let start = covering[0].start_date;
+  let end = covering[0].due_date;
+  for (const i of covering) {
+    if (i.start_date < start) start = i.start_date;
+    if (i.due_date > end) end = i.due_date;
+  }
+  return { start, end };
+}
+
+function rangeClasses(span, key) {
+  if (!span || key < span.start || key > span.end) return '';
+  return `in-range${key === span.start ? ' range-start' : ''}${key === span.end ? ' range-end' : ''}`;
+}
+
+/**
+ * 시작일·마감일 중 하나를 바꿀 때 보낼 단일 PATCH. 순서가 뒤집히면 다른 쪽도 같은 날로 맞춘다.
+ * 같은 날이면 서버와 overlay()가 start_date를 null로 정규화한다.
+ */
+function rangePatch(key, value, item) {
+  let start = key === 'start_date' ? value : (item.start_date || item.due_date);
+  let due = key === 'due_date' ? value : item.due_date;
+  if (start > due) start = due = value;
+  return { start_date: start, due_date: due };
 }
 
 /** 로컬 변경을 서버 확정본 위에 겹친 결과(화면에 보이는 값)를 계산한다. */
@@ -573,7 +599,7 @@ function peopleStrip() {
 
 function mobileCalendarView(list) {
   const sorted = list.slice().sort(dueOrder);
-  const ranges = sorted.filter(i => isRange(i) && itemCoversDate(i, state.selectedDate));
+  const span = selectedSpan(sorted);
   const now = today();
   const selected = state.selectedDate;
   const week = state.calWeek;
@@ -597,7 +623,7 @@ function mobileCalendarView(list) {
     const marks = shown.map(i => (isOpen(i) ? `<i class="dot ${i.category}"></i>` : `<span class="m-tick ${i.category}">${icon('check')}</span>`)).join('')
       + (items.length > 3 ? `<span class="m-more">+${items.length - 2}</span>` : '');
     const dow = date.getUTCDay();
-    const classes = ['m-day', calendarRangeClasses(ranges, key), date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
+    const classes = ['m-day', rangeClasses(span, key), date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
     return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}, 일정 ${items.length}건, 완료 ${done}건"><span class="m-num">${date.getUTCDate()}</span><span class="m-marks" aria-hidden="true">${marks}</span></button>`;
   }).join('');
   const step = week ? 'week' : 'month';
@@ -625,7 +651,7 @@ function mobileRow(i) {
   const entry = commentCache.get(i.id);
   const reply = i.comment_count || entry?.failed;
   return `<div class="m-row ${i.category} ${i.status}"><button class="m-check" data-toggle="${i.id}" aria-pressed="${done}" aria-label="${esc(i.title)} 완료"><span>${icon('check')}</span></button>
- <button class="m-open" data-item="${i.id}" data-slot="feed"><span class="m-line"><strong class="clip">${esc(i.title)}</strong><span class="m-time">${esc(feedTime(i))}</span>${avatar(member(i.assignee_id))}</span>
+ <button class="m-open" data-item="${i.id}" data-slot="feed"><span class="m-line">${isRange(i) ? `<span class="m-title"><strong class="clip">${esc(i.title)}</strong><span class="m-range">${rangeLabel(i)}</span></span>` : `<strong class="clip">${esc(i.title)}</strong>`}<span class="m-time">${esc(i.due_time)}</span>${avatar(member(i.assignee_id))}</span>
  <span class="m-reply" ${reply ? '' : 'hidden'}><span class="feed-count">${icon('chat')}<span>${i.comment_count || 0}</span></span><span class="feed-preview">${commentPreview(entry)}</span></span></button>
  <button class="m-link feed-retry" data-retry-comments="${i.id}" ${entry?.failed ? '' : 'hidden'}>댓글 다시 불러오기</button></div>`;
 }
@@ -735,7 +761,7 @@ function calendarView(list) {
   const first = new Date(Date.UTC(state.year, state.month, 1)).getUTCDay();
   const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
   const sorted = list.slice().sort(dueOrder);
-  const ranges = sorted.filter(i => isRange(i) && itemCoversDate(i, state.selectedDate));
+  const span = selectedSpan(sorted);
   const now = today();
   const cells = Array.from({ length: Math.ceil((first + last) / 7) * 7 }, (_, n) => {
     const date = new Date(Date.UTC(state.year, state.month, n - first + 1));
@@ -743,11 +769,15 @@ function calendarView(list) {
     const selected = key === state.selectedDate;
     const items = sorted.filter(i => itemCoversDate(i, key));
     const chips = items.slice(0, 3).map(i => {
-      const label = esc(`${key} · ${i.due_time} · ${categories[i.category]} · ${i.title}`);
-      return `<button class="calchip ${i.category} ${i.status}" data-item="${i.id}" data-slot="calendar" data-calendar-date="${key}" title="${label}" aria-label="${label}">${i.status === 'done' ? '<span class="caldone">✓</span>' : ''}<span class="caltime">${esc(i.due_time)}</span><span class="caltext">${esc(i.title)}</span></button>`;
+      const range = isRange(i);
+      const dates = range ? `${i.start_date} ~ ${i.due_date}` : key;
+      const label = esc(`${dates} · ${i.due_time} · ${categories[i.category]} · ${i.title}`);
+      // 기간 일정은 마감일에만 마감 시각을, 시작일·중간 날짜에는 끝나는 날(~12.20)을 보여 준다.
+      const time = range && key !== i.due_date ? `~${shortDate(i.due_date)}` : i.due_time;
+      return `<button class="calchip ${i.category} ${i.status}" data-item="${i.id}" data-slot="calendar" data-calendar-date="${key}" title="${label}" aria-label="${label}">${i.status === 'done' ? '<span class="caldone">✓</span>' : ''}<span class="caltime">${esc(time)}</span><span class="caltext">${esc(i.title)}</span></button>`;
     }).join('');
     const more = items.length > 3 ? `<button class="calmore" data-select-date="${key}" data-slot="more">+${items.length - 3}개 더보기</button>` : '';
-    return `<div class="daycell ${calendarRangeClasses(ranges, key)} ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${key}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${chips}${more}</div>`;
+    return `<div class="daycell ${rangeClasses(span, key)} ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${key}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${chips}${more}</div>`;
   }).join('');
   const active = state.category || state.query || state.project || state.assignee;
   return `<div class="calendar-split"><section class="calendar-main" aria-labelledby="viewTitle"><div class="calendar-tools">
@@ -877,8 +907,9 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
     flushDrawer();
     state.itemId = null;
     if (drawerOrigin) {
-      const { id, slot } = drawerOrigin;
-      const selector = slot ? `[data-item="${id}"][data-slot="${CSS.escape(slot)}"]` : `[data-item="${id}"]`;
+      const { id, slot, date } = drawerOrigin;
+      // 기간 일정은 여러 날에 칩이 있으므로, 실제로 눌렀던 날짜의 칩으로 돌아간다.
+      const selector = `[data-item="${id}"]${slot ? `[data-slot="${CSS.escape(slot)}"]` : ''}${date ? `[data-calendar-date="${CSS.escape(date)}"]` : ''}`;
       (document.querySelector(selector) || $('view').querySelector('[data-select-date][aria-pressed="true"]'))?.focus({ preventScroll: true });
       drawerOrigin = null;
     }
@@ -1052,6 +1083,21 @@ function openSettings() {
 
 // ---------- 일정 작성 ----------
 
+/** 마감 일시 입력: 1행 [시작일] ~ [마감일], 2행 [마감 시각]. 드로어와 새 일정 폼이 함께 쓴다. */
+function whenFields(start, due, time) {
+  const day = 'class="input" type="date" min="2000-01-01" max="2099-12-31"';
+  return `<div class="when-fields"><input ${day} ${start} aria-label="시작일"><span class="when-sep" aria-hidden="true">~</span><input ${day} ${due} aria-label="마감일"><input class="input when-time" type="time" ${time} aria-label="마감 시각"></div>`;
+}
+
+/** 새 일정 폼의 날짜 순서를 자동으로 맞추고, 두 칸이 비지 않게 한다(iOS 빈 date 칸 방지). */
+function syncEntryRange(field) {
+  const { start_date: start, due_date: due } = field.form.elements;
+  if (!field.value) { field.value = (field === start ? due : start).value; return; }
+  const next = rangePatch(field.name, field.value, { start_date: start.value || due.value, due_date: due.value || start.value });
+  start.value = next.start_date;
+  due.value = next.due_date;
+}
+
 function openEntry(status = 'todo', date = today()) {
   if (!state.ready) return;
   $('entry').innerHTML = `${closeButton()}<h2 id="entryTitle">새 일정</h2><form id="entryForm"><div class="formgrid">
@@ -1059,8 +1105,8 @@ function openEntry(status = 'todo', date = today()) {
  <label>카테고리<select class="input" name="category">${objectOptions(categories, state.category || 'upload')}</select></label>
  <label>담당 팀원<select class="input" name="assignee_id">${memberOptions(state.memberId)}</select></label>
  <label class="full">프로젝트<input class="input" name="project" list="entryProjects" value="${esc(state.project || '공통')}" required maxlength="70">${projectList('entryProjects')}</label>
- <label class="full">시작일 (선택)<input class="input" type="date" name="start_date" min="2000-01-01" max="2099-12-31"></label>
- <label>마감일<input class="input" type="date" name="due_date" value="${esc(date)}" min="2000-01-01" max="2099-12-31" required></label><label>마감 시각<input class="input" type="time" name="due_time" value="18:00" required></label>
+ <div class="full when-group" role="group" aria-labelledby="entryWhen"><span class="when-label" id="entryWhen">마감 일시</span>${whenFields(
+    `name="start_date" value="${esc(date)}" required`, `name="due_date" value="${esc(date)}" required`, 'name="due_time" value="18:00" required')}</div>
  <label>상태<select class="input" name="status">${objectOptions(statuses, status)}</select></label><label>우선순위<select class="input" name="priority">${objectOptions(priorities, 'normal')}</select></label>
  <label class="full">일정 알람<select class="input" name="alarm">${options(Object.entries(alarmChoices).filter(([k]) => k !== 'custom'), '30')}</select></label>
  <label class="full">메모<textarea class="input" name="description" maxlength="5000"></textarea></label>
@@ -1102,7 +1148,7 @@ function openDrawer(id) {
   state.itemId = id;
   state.comments = [];
   state.customAlarm = false;
-  const property = (name, value) => `<dt>${name}</dt><dd>${value}</dd>`;
+  const property = (name, value, wide) => `<dt${wide ? ' class="wide"' : ''}>${name}</dt><dd${wide ? ' class="wide"' : ''}>${value}</dd>`;
   const select = (label, key, choices) => `<select class="input" data-property="${key}" aria-label="${label}">${choices}</select>`;
   $('drawer').innerHTML = `${closeButton()}<span id="drawerTag"></span><h2 class="sr" id="drawerTitle">일정 상세</h2>
  <textarea class="title-input" data-property="title" rows="1" maxlength="100" aria-label="일정 제목"></textarea><dl class="props">
@@ -1111,7 +1157,7 @@ function openDrawer(id) {
  ${property('담당 팀원', select('담당 팀원', 'assignee_id', memberOptions()))}
  ${property('상태', select('상태', 'status', objectOptions(statuses)))}
  ${property('우선순위', select('우선순위', 'priority', objectOptions(priorities)))}
- ${property('기간 / 마감', '<div class="date-fields"><label>시작일 (선택)<input class="input" type="date" data-property="start_date" min="2000-01-01" max="2099-12-31"></label><div class="pair"><label>마감일<input class="input" type="date" data-property="due_date" min="2000-01-01" max="2099-12-31" aria-label="마감일"></label><label>마감 시각<input class="input" type="time" data-property="due_time" aria-label="마감 시각"></label></div></div>')}
+ ${property('마감 일시', whenFields('data-property="start_date"', 'data-property="due_date"', 'data-property="due_time"'), true)}
  ${property('일정 알람', `${select('일정 알람', 'alarm', objectOptions(alarmChoices))}<input class="input" type="datetime-local" data-property="alarm_at" aria-label="알람 일시" style="margin-top:6px" hidden>`)}
  </dl><hr class="divider"><h3>상세 메모</h3><textarea class="input" data-property="description" maxlength="5000" placeholder="아직 작성된 메모가 없습니다." aria-label="상세 메모"></textarea>
  <h3>체크리스트 <span class="muted small" id="checkProgress"></span></h3><div id="checklist"></div>
@@ -1128,7 +1174,7 @@ function openDrawer(id) {
 function drawerValues(item) {
   return {
     title: item.title, category: item.category, project: item.project, assignee_id: String(item.assignee_id ?? ''),
-    status: item.status, priority: item.priority, start_date: item.start_date ?? '', due_date: item.due_date, due_time: item.due_time,
+    status: item.status, priority: item.priority, start_date: item.start_date || item.due_date, due_date: item.due_date, due_time: item.due_time,
     alarm: alarmChoice(item), alarm_at: item.effective_alarm_at, description: item.description,
   };
 }
@@ -1167,6 +1213,7 @@ function fieldPatch(key, value, item) {
   if (key === 'assignee_id') return { assignee_id: value ? Number(value) : null };
   if (key === 'alarm') return value === 'custom' ? { alarm_enabled: true, alarm_at: item.effective_alarm_at } : alarmPatch(value, item);
   if (key === 'alarm_at') return { alarm_enabled: true, alarm_at: value };
+  if (key === 'start_date' || key === 'due_date') return rangePatch(key, value, item);
   return { [key]: value };
 }
 
@@ -1222,17 +1269,11 @@ async function saveField(field) {
       return;
     }
   }
-  if ((!value && ['title', 'due_date', 'due_time', 'alarm_at'].includes(key)) || !field.checkValidity()) {
+  if ((!value && ['title', 'start_date', 'due_date', 'due_time', 'alarm_at'].includes(key)) || !field.checkValidity()) {
     field.value = field.dataset.saved;
     return;
   }
   if (value === field.dataset.saved) return;
-  if ((key === 'start_date' && value > item.due_date)
-      || (key === 'due_date' && item.start_date && item.start_date > value)) {
-    field.value = field.dataset.saved;
-    notify('시작일은 마감일보다 늦을 수 없어요.');
-    return;
-  }
   field.dataset.saved = value;
   await patchItem(item.id, fieldPatch(key, value, item));
 }
@@ -1744,7 +1785,7 @@ document.addEventListener('click', event => {
     const id = Number(d.item);
     const item = findItem(id);
     if (!item) return;
-    drawerOrigin = { id, slot: d.slot };
+    drawerOrigin = { id, slot: d.slot, date: d.calendarDate };
     if (d.slot === 'calendar') { selectDate(d.calendarDate); renderView(); }
     openDrawer(id);
   } else if (d.retryComments) loadComments(Number(d.retryComments));
@@ -1790,6 +1831,7 @@ document.addEventListener('change', event => {
   } else if (field.id === 'beforeStart') { engine.beforeStart = field.checked; renderClock(); }
   else if (d.filter) { state[d.filter] = field.value; renderView(); $('view').querySelector(`[data-filter=${d.filter}]`)?.focus(); }
   else if (d.property) saveField(field);
+  else if (field.form?.id === 'entryForm' && ['start_date', 'due_date'].includes(field.name)) syncEntryRange(field);
   else if (d.check) {
     const item = findItem(state.itemId);
     patchItem(item.id, { checklist: item.checklist.map((c, n) => (n === Number(d.check) ? { ...c, done: field.checked } : c)) });
@@ -1835,6 +1877,7 @@ const forms = {
   },
   async entryForm(form, { alarm, ...data }) {
     const body = { ...data, ...alarmPatch(alarm, data), assignee_id: data.assignee_id ? Number(data.assignee_id) : null, created_by: state.memberId };
+    if (!body.start_date || body.start_date === body.due_date) delete body.start_date; // 하루 일정
     const result = await attempt(() => api('/api/items', 'POST', body));
     if (!result) return;
     $('entry').close();

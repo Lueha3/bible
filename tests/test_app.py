@@ -169,6 +169,24 @@ class ItemApiTest(ServerCase):
         self.api("PATCH", url, {"start_date": "2026-12-16"})
         self.assertIsNone(self.api("PATCH", url, {"due_date": "2026-12-16"})["item"]["start_date"])
 
+    def test_schedule_range_single_patch(self):
+        # 드로어의 rangePatch()는 시작일·마감일을 한 번의 PATCH로 함께 보낸다.
+        item = self.new_item(due_date="2026-12-15", due_time="18:00")
+        url = "/api/items/%d" % item["id"]
+        self.assertIsNone(item["start_date"])
+        updated = self.api("PATCH", url, {"start_date": "2026-12-15", "due_date": "2026-12-20"})["item"]
+        self.assertEqual((updated["start_date"], updated["due_date"], updated["due_time"]),
+                         ("2026-12-15", "2026-12-20", "18:00"))
+        # 순서가 뒤집혀 같은 날로 맞춘 경우: 하루 일정으로 정규화된다.
+        same = self.api("PATCH", url, {"start_date": "2026-12-22", "due_date": "2026-12-22"})["item"]
+        self.assertEqual((same["start_date"], same["due_date"]), (None, "2026-12-22"))
+        self.api("PATCH", url, {"start_date": "2026-12-15", "due_date": "2026-12-20"})
+        # 역전된 범위는 거부하고 기존 값을 그대로 둔다.
+        self.api("PATCH", url, {"start_date": "2026-12-21", "due_date": "2026-12-20"}, expect=400)
+        kept = self.api("GET", url)["item"]
+        self.assertEqual((kept["start_date"], kept["due_date"]), ("2026-12-15", "2026-12-20"))
+        self.assertEqual(Database(self.db_path).get_item(item["id"])["start_date"], "2026-12-15")
+
     def test_schedule_range_create_validation(self):
         body = {"title": "기간 일정", "category": "dev", "due_date": "2026-12-20"}
         for start in ("2026-12-21", "2026-02-30", "20261215", False):
