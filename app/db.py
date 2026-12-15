@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS schedule_items (
     assignee_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
     status TEXT NOT NULL DEFAULT 'todo' CHECK(status IN ('todo','in_progress','review','done')),
     priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('urgent','high','normal','low')),
+    start_date TEXT,
     due_date TEXT NOT NULL,
     due_time TEXT DEFAULT '18:00',
     alarm_enabled INTEGER NOT NULL DEFAULT 1,
@@ -132,6 +133,7 @@ PG_SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )""",
+    "ALTER TABLE schedule_items ADD COLUMN IF NOT EXISTS start_date TEXT",
     """CREATE TABLE IF NOT EXISTS item_comments (
         id SERIAL PRIMARY KEY,
         item_id INTEGER NOT NULL REFERENCES schedule_items(id) ON DELETE CASCADE,
@@ -318,6 +320,7 @@ def _item_fields(conn, data):
         "assignee_id": lambda v: _member_id(conn, v, "담당 팀원"),
         "status": lambda v: _choice(v, "상태", STATUSES),
         "priority": lambda v: _choice(v, "우선순위", PRIORITIES),
+        "start_date": lambda v: None if v in (None, "") else _date(v, "시작일"),
         "due_date": lambda v: _date(v, "마감일"),
         "due_time": lambda v: _time(v, "마감 시각") if v else DEFAULT_DUE_TIME,
         "alarm_enabled": lambda v: _bool(v, "알람 사용 여부"),
@@ -328,6 +331,16 @@ def _item_fields(conn, data):
     if "checklist" in data:
         fields["checklist_json"] = _checklist(data["checklist"])
     return fields
+
+
+def _normalize_item_range(fields, item):
+    start, due = item.get("start_date"), item["due_date"]
+    if start is None:
+        return
+    if start > due:
+        raise ValidationError("시작일은 마감일보다 늦을 수 없습니다.")
+    if start == due:
+        fields["start_date"] = None
 
 
 # ---------- 휴대폰 알림(Web Push) 구독 검증 ----------
@@ -704,6 +717,9 @@ class Database:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(SQLITE_SCHEMA)
             with self._write() as conn:
+                columns = conn.execute("PRAGMA table_info(schedule_items)")
+                if not any(column["name"] == "start_date" for column in columns):
+                    conn.execute("ALTER TABLE schedule_items ADD COLUMN start_date TEXT")
                 self._init_data(conn, seed)
 
     # ----- 연결 -----
@@ -724,7 +740,7 @@ class Database:
         return raw
 
     def _ensure_pg_ready(self, raw):
-        """프로세스당 1회: 최신 스키마의 마지막 테이블(push_subscriptions)이 없을 때만 스키마·초기 데이터를 만든다.
+        """프로세스당 1회: push_subscriptions 테이블 또는 일정 시작일 컬럼이 없으면 스키마·초기 데이터를 만든다.
 
         모든 문장이 IF NOT EXISTS / ON CONFLICT DO NOTHING이라 구버전 DB에 다시 돌려도 데이터와 rev는 그대로다.
         """
@@ -735,8 +751,12 @@ class Database:
                 return
             conn = self._wrap(raw)
             _set_autocommit(raw, True)
-            row = conn.execute("SELECT to_regclass('public.push_subscriptions') AS reg").fetchone()
-            if row["reg"] is None:
+            row = conn.execute(
+                "SELECT to_regclass('public.push_subscriptions') AS reg, "
+                "(SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
+                "AND table_name = 'schedule_items' AND column_name = 'start_date') AS start_date"
+            ).fetchone()
+            if row["reg"] is None or row["start_date"] is None:
                 _set_autocommit(raw, False)
                 try:
                     conn.execute("SELECT pg_advisory_xact_lock(7070707)")
@@ -966,8 +986,11 @@ class Database:
 
     # 일정
 
-    def _get_item(self, conn, item_id):
-        row = conn.execute(ITEM_SELECT + " WHERE i.id = ?", (item_id,)).fetchone()
+    def _get_item(self, conn, item_id, for_update=False):
+        sql = ITEM_SELECT + " WHERE i.id = ?"
+        if for_update and self.backend == "postgres":
+            sql += " FOR UPDATE OF i"
+        row = conn.execute(sql, (item_id,)).fetchone()
         if not row:
             raise NotFoundError("일정을 찾을 수 없습니다.")
         return _item_dict(row)
@@ -1007,6 +1030,7 @@ class Database:
 
         def run(conn):
             fields = _item_fields(conn, data)
+            _normalize_item_range(fields, fields)
             fields["created_by"] = _member_id(conn, data.get("created_by"), "작성자")
             fields["created_at"] = fields["updated_at"] = _stamp()
             # 컬럼 이름은 위 검증기에서 정한 고정 키만 쓴다.
@@ -1020,10 +1044,11 @@ class Database:
 
     def update_item(self, item_id, data):
         def run(conn):
-            before = self._get_item(conn, item_id)
+            before = self._get_item(conn, item_id, for_update=True)
             fields = _item_fields(conn, data)
             if not fields:
                 raise ValidationError("변경할 내용이 없습니다.")
+            _normalize_item_range(fields, {**before, **fields})
             after = {**before, **fields}
             if before["alarm_at"] and "alarm_at" not in fields:
                 # 마감을 옮기면 직접 지정한 알람도 같은 간격을 유지한다.

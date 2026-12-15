@@ -164,7 +164,7 @@ class IconTest(unittest.TestCase):
         self.assertEqual(icons["/icon-maskable-512.png"]["purpose"], "maskable")
         self.assertEqual({icons[s]["purpose"] for s in ("/icon.svg", "/icon-192.png", "/icon-512.png")}, {"any"})
         sw = (STATIC / "sw.js").read_text()
-        self.assertIn("const CACHE = 'jenfloxplan-v8';", sw)
+        self.assertIn("const CACHE = 'jenfloxplan-v9';", sw)
         self.assertIn("'/push.js'", sw)
         for needle in ("addEventListener('push'", "showNotification(title", "icon: '/icon-192.png'",
                        "badge: '/icon-192.png'", "'pushsubscriptionchange'", "/?alarm=verse"):
@@ -654,7 +654,8 @@ class CronTest(PushEnv, ServerCase):
 # ---------- 6. 구버전 PostgreSQL 마이그레이션 ----------
 
 class _PgState:
-    def __init__(self, tables, rev):
+    def __init__(self, tables, rev, start_date):
+        self.start_date = start_date
         self.tables = set(tables)
         self.rev = rev
         self.statements = []
@@ -674,7 +675,8 @@ class _PgCursor:
         self.rows, self.rowcount = [], 0
         if "to_regclass" in sql:
             name = sql.split("'public.")[1].split("'")[0]
-            self.rows = [{"reg": name if name in state.tables else None}]
+            self.rows = [{"reg": name if name in state.tables else None,
+                          "start_date": "start_date" if state.start_date else None}]
         elif sql.startswith("CREATE TABLE IF NOT EXISTS"):
             self.conn.pending_tables.add(sql.split()[5])
         elif sql.startswith("UPDATE sync_state"):
@@ -734,8 +736,8 @@ class PgMigrationTest(unittest.TestCase):
     OLD_TABLES = ("members", "schedule_items", "item_comments", "devotional_settings", "devotional_checkins",
                   "sync_state")
 
-    def make(self, tables, rev):
-        self.state = _PgState(tables, rev)
+    def make(self, tables, rev, start_date=True):
+        self.state = _PgState(tables, rev, start_date)
         patcher = mock.patch.object(db_mod, "_load_pg_driver",
                                     return_value=("psycopg2", _PgDriver(self.state), None))
         patcher.start()
@@ -761,6 +763,14 @@ class PgMigrationTest(unittest.TestCase):
         self.assertFalse(db.claim_push("verse:2026-12-13"))
         self.assertTrue(any("ON CONFLICT (key) DO NOTHING" in s for s in self.state.statements))
         self.assertEqual((self.state.rev, db.get_rev()), (41, 41))
+
+    def test_database_with_push_tables_gets_schedule_start_date(self):
+        db = self.make(self.OLD_TABLES + ("push_log", "push_subscriptions"), rev=41, start_date=False)
+        self.assertEqual(db.get_rev(), 41)
+        self.assertEqual(db.get_rev(), 41)
+        joined = "\n".join(self.state.statements)
+        self.assertEqual(joined.count("to_regclass"), 1)
+        self.assertEqual(joined.count("ALTER TABLE schedule_items ADD COLUMN IF NOT EXISTS start_date TEXT"), 1)
 
     def test_current_database_skips_migration(self):
         db = self.make(self.OLD_TABLES + ("push_log", "push_subscriptions"), rev=3)

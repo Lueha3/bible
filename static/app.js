@@ -147,9 +147,25 @@ const findItem = id => state.items.find(i => i.id === id);
 const isOpen = item => item.status !== 'done';
 const dueOrder = (a, b) => `${a.due_date}${a.due_time}`.localeCompare(`${b.due_date}${b.due_time}`) || a.id - b.id;
 
+const isRange = item => item.start_date && item.start_date < item.due_date;
+const itemCoversDate = (item, key) => isRange(item)
+  ? item.start_date <= key && key <= item.due_date
+  : item.due_date === key;
+const itemDates = item => `${isRange(item) ? `${shortDate(item.start_date)}~` : ''}${shortDate(item.due_date)}`;
+const feedTime = item => `${isRange(item) ? `${itemDates(item)} · ` : ''}${item.due_time}`;
+
+function calendarRangeClasses(ranges, key) {
+  const covering = ranges.filter(item => itemCoversDate(item, key));
+  if (!covering.length) return '';
+  const starts = covering.every(item => item.start_date === key);
+  const ends = covering.every(item => item.due_date === key);
+  return `in-range${starts ? ' range-start' : ''}${ends ? ' range-end' : ''}`;
+}
+
 /** 로컬 변경을 서버 확정본 위에 겹친 결과(화면에 보이는 값)를 계산한다. */
 function overlay(item, patch) {
   const next = { ...item, ...patch };
+  if (next.start_date === next.due_date) next.start_date = null;
   if ('assignee_id' in patch) next.assignee_name = member(patch.assignee_id)?.name ?? null;
   if (['alarm_at', 'due_date', 'due_time'].some(key => key in patch)) {
     next.effective_alarm_at = next.alarm_at || minutesBefore(next.due_date, next.due_time, 30);
@@ -486,14 +502,14 @@ function render() {
 
 function task(i) {
   const late = isOpen(i) && i.due_date <= today();
-  return `<button class="task ${i.status}" data-item="${i.id}">${tag(i.category)}<strong>${esc(i.title)}</strong><span class="project">${esc(i.project)}</span><span class="task-foot"><span class="flex">${icon(i.status === 'done' ? 'check' : 'calendar')}${shortDate(i.due_date)} · ${esc(i.due_time)}</span>${late ? `<span class="dd late">${countdown(i.due_date)}</span>` : ''}${avatar(member(i.assignee_id))}</span></button>`;
+  return `<button class="task ${i.status}" data-item="${i.id}">${tag(i.category)}<strong>${esc(i.title)}</strong><span class="project">${esc(i.project)}</span><span class="task-foot"><span class="flex">${icon(i.status === 'done' ? 'check' : 'calendar')}${itemDates(i)} · ${esc(i.due_time)}</span>${late ? `<span class="dd late">${countdown(i.due_date)}</span>` : ''}${avatar(member(i.assignee_id))}</span></button>`;
 }
 
 function listRow(i) {
   const done = i.status === 'done';
   const late = !done && i.due_date <= today();
   return `<div class="list-row ${i.status}"><button class="tick" data-toggle="${i.id}" aria-pressed="${done}" aria-label="${esc(i.title)} 완료">${icon('check')}</button>
- <button class="list-main" data-item="${i.id}">${tag(i.category)}<span><strong>${esc(i.title)}</strong><small>${esc(i.project)} · ${statuses[i.status]}</small></span>${done ? '<span></span>' : `<span class="dd ${late ? 'late' : ''}">${countdown(i.due_date)}</span>`}<small class="when">${shortDate(i.due_date)} · ${esc(i.due_time)}</small>${avatar(member(i.assignee_id))}</button></div>`;
+ <button class="list-main" data-item="${i.id}">${tag(i.category)}<span><strong>${esc(i.title)}</strong><small>${esc(i.project)} · ${statuses[i.status]}</small></span>${done ? '<span></span>' : `<span class="dd ${late ? 'late' : ''}">${countdown(i.due_date)}</span>`}<small class="when">${itemDates(i)} · ${esc(i.due_time)}</small>${avatar(member(i.assignee_id))}</button></div>`;
 }
 
 function viewHead(title, aside = '') {
@@ -518,7 +534,7 @@ function renderView() {
   if (scroll) $('view').querySelector('.m-people').scrollLeft = scroll;
   if (state.view === 'calendar') {
     for (const item of list) {
-      if (item.due_date === state.selectedDate && item.comment_count && !commentCache.has(item.id)) loadComments(item.id);
+      if (itemCoversDate(item, state.selectedDate) && item.comment_count && !commentCache.has(item.id)) loadComments(item.id);
     }
   }
   renderMobileChrome();
@@ -556,11 +572,8 @@ function peopleStrip() {
 }
 
 function mobileCalendarView(list) {
-  const byDate = new Map();
-  for (const item of list.sort(dueOrder)) {
-    if (!byDate.has(item.due_date)) byDate.set(item.due_date, []);
-    byDate.get(item.due_date).push(item);
-  }
+  const sorted = list.slice().sort(dueOrder);
+  const ranges = sorted.filter(i => isRange(i) && itemCoversDate(i, state.selectedDate));
   const now = today();
   const selected = state.selectedDate;
   const week = state.calWeek;
@@ -578,13 +591,13 @@ function mobileCalendarView(list) {
   const cells = Array.from({ length }, (_, n) => {
     const key = addDays(start, n);
     const date = utc(key);
-    const items = byDate.get(key) || [];
+    const items = sorted.filter(i => itemCoversDate(i, key));
     const done = items.filter(i => !isOpen(i)).length;
     const shown = items.length > 3 ? items.slice(0, 2) : items;
     const marks = shown.map(i => (isOpen(i) ? `<i class="dot ${i.category}"></i>` : `<span class="m-tick ${i.category}">${icon('check')}</span>`)).join('')
       + (items.length > 3 ? `<span class="m-more">+${items.length - 2}</span>` : '');
     const dow = date.getUTCDay();
-    const classes = ['m-day', date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
+    const classes = ['m-day', calendarRangeClasses(ranges, key), date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
     return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}, 일정 ${items.length}건, 완료 ${done}건"><span class="m-num">${date.getUTCDate()}</span><span class="m-marks" aria-hidden="true">${marks}</span></button>`;
   }).join('');
   const step = week ? 'week' : 'month';
@@ -592,7 +605,7 @@ function mobileCalendarView(list) {
   return `<div class="m-cal"><div class="m-month"><h1 id="viewTitle">${state.year}년 ${state.month + 1}월</h1><button class="m-pill" data-action="today"><span>오늘</span></button>${nav(-1)}${nav(1)}</div>
  <div class="m-grid">${Array.from(WEEKDAYS, (x, n) => `<span class="m-dow ${n === 0 ? 'sun' : n === 6 ? 'sat' : ''}" aria-hidden="true">${x}</span>`).join('')}${cells}</div>
  <button class="m-fold" data-action="fold" aria-expanded="${!week}" aria-label="${week ? '월간 달력 펼치기' : '주간 달력으로 접기'}">${icon(week ? 'down' : 'up')}</button>
- <section class="m-agenda" aria-labelledby="feedDate">${mobileAgenda(byDate.get(selected) || [])}</section></div>`;
+ <section class="m-agenda" aria-labelledby="feedDate">${mobileAgenda(sorted.filter(i => itemCoversDate(i, selected)))}</section></div>`;
 }
 
 function mobileAgenda(items) {
@@ -601,7 +614,7 @@ function mobileAgenda(items) {
   const active = state.category || state.query || state.project || state.assignee;
   const clear = active ? `<div class="m-chips"><button class="m-clear" data-action="reset"><span>${state.category ? `${esc(categories[state.category])} · ` : ''}필터 해제 ×</span></button></div>` : '';
   const groups = [...new Set(items.map(i => i.category))].map(category => `<section class="m-group ${category}" aria-label="${categories[category]}"><h3 class="m-cat"><i class="dot"></i>${categories[category]}</h3>${items.filter(i => i.category === category).map(mobileRow).join('')}</section>`).join('');
-  const hasItems = state.items.some(i => i.due_date === key);
+  const hasItems = state.items.some(i => itemCoversDate(i, key));
   return `<div class="m-agenda-head" aria-live="polite"><div class="flex"><h2 id="feedDate" tabindex="-1">${dayLabel(key)}</h2>${key === today() ? '<span class="m-tag">오늘</span>' : ''}</div>
  <div class="m-progress"><i class="m-ring" style="--p:${Math.round(done / (items.length || 1) * 100)}%"></i>완료 ${done}/${items.length}</div></div>${clear}
  ${groups || `<div class="empty m-empty"><p>${hasItems ? '필터에 맞는 일정이 없습니다.' : '이 날의 일정이 없습니다.'}</p><button class="m-link" data-new-date="${key}">+ 이 날 일정 추가</button></div>`}`;
@@ -612,7 +625,7 @@ function mobileRow(i) {
   const entry = commentCache.get(i.id);
   const reply = i.comment_count || entry?.failed;
   return `<div class="m-row ${i.category} ${i.status}"><button class="m-check" data-toggle="${i.id}" aria-pressed="${done}" aria-label="${esc(i.title)} 완료"><span>${icon('check')}</span></button>
- <button class="m-open" data-item="${i.id}" data-slot="feed"><span class="m-line"><strong class="clip">${esc(i.title)}</strong><span class="m-time">${esc(i.due_time)}</span>${avatar(member(i.assignee_id))}</span>
+ <button class="m-open" data-item="${i.id}" data-slot="feed"><span class="m-line"><strong class="clip">${esc(i.title)}</strong><span class="m-time">${esc(feedTime(i))}</span>${avatar(member(i.assignee_id))}</span>
  <span class="m-reply" ${reply ? '' : 'hidden'}><span class="feed-count">${icon('chat')}<span>${i.comment_count || 0}</span></span><span class="feed-preview">${commentPreview(entry)}</span></span></button>
  <button class="m-link feed-retry" data-retry-comments="${i.id}" ${entry?.failed ? '' : 'hidden'}>댓글 다시 불러오기</button></div>`;
 }
@@ -721,30 +734,27 @@ function calendarView(list) {
   if (isMobile()) return mobileCalendarView(list);
   const first = new Date(Date.UTC(state.year, state.month, 1)).getUTCDay();
   const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
-  const byDate = new Map();
-  for (const item of list.sort(dueOrder)) {
-    if (!byDate.has(item.due_date)) byDate.set(item.due_date, []);
-    byDate.get(item.due_date).push(item);
-  }
+  const sorted = list.slice().sort(dueOrder);
+  const ranges = sorted.filter(i => isRange(i) && itemCoversDate(i, state.selectedDate));
   const now = today();
   const cells = Array.from({ length: Math.ceil((first + last) / 7) * 7 }, (_, n) => {
     const date = new Date(Date.UTC(state.year, state.month, n - first + 1));
     const key = date.toISOString().slice(0, 10);
     const selected = key === state.selectedDate;
-    const items = byDate.get(key) || [];
+    const items = sorted.filter(i => itemCoversDate(i, key));
     const chips = items.slice(0, 3).map(i => {
       const label = esc(`${key} · ${i.due_time} · ${categories[i.category]} · ${i.title}`);
-      return `<button class="calchip ${i.category} ${i.status}" data-item="${i.id}" data-slot="calendar" title="${label}" aria-label="${label}">${i.status === 'done' ? '<span class="caldone">✓</span>' : ''}<span class="caltime">${esc(i.due_time)}</span><span class="caltext">${esc(i.title)}</span></button>`;
+      return `<button class="calchip ${i.category} ${i.status}" data-item="${i.id}" data-slot="calendar" data-calendar-date="${key}" title="${label}" aria-label="${label}">${i.status === 'done' ? '<span class="caldone">✓</span>' : ''}<span class="caltime">${esc(i.due_time)}</span><span class="caltext">${esc(i.title)}</span></button>`;
     }).join('');
     const more = items.length > 3 ? `<button class="calmore" data-select-date="${key}" data-slot="more">+${items.length - 3}개 더보기</button>` : '';
-    return `<div class="daycell ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${key}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${chips}${more}</div>`;
+    return `<div class="daycell ${calendarRangeClasses(ranges, key)} ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${key}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${chips}${more}</div>`;
   }).join('');
   const active = state.category || state.query || state.project || state.assignee;
   return `<div class="calendar-split"><section class="calendar-main" aria-labelledby="viewTitle"><div class="calendar-tools">
  <h1 id="viewTitle">${state.year}년 ${state.month + 1}월</h1><div class="flex month-nav"><button class="iconbtn" data-month="-1" aria-label="이전 달">${icon('left')}</button><button class="btn" data-action="today">오늘</button><button class="iconbtn" data-month="1" aria-label="다음 달">${icon('right')}</button></div>
  <div class="filters">${filterControls()}${active ? '<button class="btn" data-action="reset">초기화</button>' : ''}</div>${cutoffPill('tools')}
  </div><div class="month">${Array.from(WEEKDAYS, x => `<div class="weekday">${x}</div>`).join('')}${cells}</div>${categoryLegend()}</section>
- <aside class="day-feed" aria-labelledby="feedDate" tabindex="-1">${calendarFeed(byDate.get(state.selectedDate) || [])}</aside></div>`;
+ <aside class="day-feed" aria-labelledby="feedDate" tabindex="-1">${calendarFeed(sorted.filter(i => itemCoversDate(i, state.selectedDate)))}</aside></div>`;
 }
 
 function calendarFeed(items) {
@@ -754,13 +764,13 @@ function calendarFeed(items) {
   const rows = items.map(i => {
     const person = member(i.assignee_id);
     return `<button class="feed-row ${i.category} ${i.status}" data-item="${i.id}" data-slot="feed">
- <span class="meta"><b>${esc(i.due_time)}</b><i class="dot"></i>${categories[i.category]}<span class="feed-count">${icon('chat')} <span>${i.comment_count || 0}</span></span></span>
+ <span class="meta"><b>${esc(feedTime(i))}</b><i class="dot"></i>${categories[i.category]}<span class="feed-count">${icon('chat')} <span>${i.comment_count || 0}</span></span></span>
  <strong class="feed-title">${i.status === 'done' ? '✓ ' : ''}${esc(i.title)}</strong>
  <span class="meta">${avatar(person)}${esc(person?.name ?? '미지정')} · ${esc(i.project)}</span>
  <span class="feed-preview" ${i.comment_count || commentCache.get(i.id)?.failed ? '' : 'hidden'}>${commentPreview(commentCache.get(i.id))}</span></button>
  <button class="link feed-retry" data-retry-comments="${i.id}" ${commentCache.get(i.id)?.failed ? '' : 'hidden'}>댓글 다시 불러오기</button>`;
   }).join('');
-  const hasItems = state.items.some(i => i.due_date === state.selectedDate);
+  const hasItems = state.items.some(i => itemCoversDate(i, state.selectedDate));
   return `<div class="calendar-tools feed-heading" aria-live="polite"><h2 id="feedDate">${heading}</h2>${state.selectedDate === today() ? '<span class="today-badge">오늘</span>' : ''}</div>
  <div class="feed-summary" aria-live="polite"><span>일정 ${items.length}</span><span>${icon('chat')} 댓글 <span id="feedCommentTotal">${count}</span></span></div>
  ${rows || `<p class="empty">${hasItems ? '필터에 맞는 일정이 없습니다.' : '이 날의 일정이 없습니다.'}</p>`}
@@ -775,7 +785,7 @@ function cutoffView(list) {
     const done = group.filter(t => !isOpen(t)).length;
     const pct = Math.round(done / group.length * 100);
     const late = isOpen(i) && i.due_date <= today();
-    return `<button class="pr-row" data-item="${i.id}"><span><strong>${esc(i.project)}</strong><small>${esc(i.title)}</small></span><span><small>${pct}% · ${done}/${group.length}</small><span class="progress"><i style="width:${pct}%"></i></span></span><span>${shortDate(i.due_date)} · ${esc(i.due_time)}</span><span class="dd ${late ? 'late' : ''}">${isOpen(i) ? countdown(i.due_date) : '완료'}</span></button>`;
+    return `<button class="pr-row" data-item="${i.id}"><span><strong>${esc(i.project)}</strong><small>${esc(i.title)}</small></span><span><small>${pct}% · ${done}/${group.length}</small><span class="progress"><i style="width:${pct}%"></i></span></span><span>${itemDates(i)} · ${esc(i.due_time)}</span><span class="dd ${late ? 'late' : ''}">${isOpen(i) ? countdown(i.due_date) : '완료'}</span></button>`;
   }).join('') || '<p class="empty">해당하는 커트라인이 없습니다.</p>'}</div>`;
 }
 
@@ -1049,6 +1059,7 @@ function openEntry(status = 'todo', date = today()) {
  <label>카테고리<select class="input" name="category">${objectOptions(categories, state.category || 'upload')}</select></label>
  <label>담당 팀원<select class="input" name="assignee_id">${memberOptions(state.memberId)}</select></label>
  <label class="full">프로젝트<input class="input" name="project" list="entryProjects" value="${esc(state.project || '공통')}" required maxlength="70">${projectList('entryProjects')}</label>
+ <label class="full">시작일 (선택)<input class="input" type="date" name="start_date" min="2000-01-01" max="2099-12-31"></label>
  <label>마감일<input class="input" type="date" name="due_date" value="${esc(date)}" min="2000-01-01" max="2099-12-31" required></label><label>마감 시각<input class="input" type="time" name="due_time" value="18:00" required></label>
  <label>상태<select class="input" name="status">${objectOptions(statuses, status)}</select></label><label>우선순위<select class="input" name="priority">${objectOptions(priorities, 'normal')}</select></label>
  <label class="full">일정 알람<select class="input" name="alarm">${options(Object.entries(alarmChoices).filter(([k]) => k !== 'custom'), '30')}</select></label>
@@ -1100,7 +1111,7 @@ function openDrawer(id) {
  ${property('담당 팀원', select('담당 팀원', 'assignee_id', memberOptions()))}
  ${property('상태', select('상태', 'status', objectOptions(statuses)))}
  ${property('우선순위', select('우선순위', 'priority', objectOptions(priorities)))}
- ${property('마감 일시', '<div class="pair"><input class="input" type="date" data-property="due_date" min="2000-01-01" max="2099-12-31" aria-label="마감일"><input class="input" type="time" data-property="due_time" aria-label="마감 시각"></div>')}
+ ${property('기간 / 마감', '<div class="date-fields"><label>시작일 (선택)<input class="input" type="date" data-property="start_date" min="2000-01-01" max="2099-12-31"></label><div class="pair"><label>마감일<input class="input" type="date" data-property="due_date" min="2000-01-01" max="2099-12-31" aria-label="마감일"></label><label>마감 시각<input class="input" type="time" data-property="due_time" aria-label="마감 시각"></label></div></div>')}
  ${property('일정 알람', `${select('일정 알람', 'alarm', objectOptions(alarmChoices))}<input class="input" type="datetime-local" data-property="alarm_at" aria-label="알람 일시" style="margin-top:6px" hidden>`)}
  </dl><hr class="divider"><h3>상세 메모</h3><textarea class="input" data-property="description" maxlength="5000" placeholder="아직 작성된 메모가 없습니다." aria-label="상세 메모"></textarea>
  <h3>체크리스트 <span class="muted small" id="checkProgress"></span></h3><div id="checklist"></div>
@@ -1117,7 +1128,7 @@ function openDrawer(id) {
 function drawerValues(item) {
   return {
     title: item.title, category: item.category, project: item.project, assignee_id: String(item.assignee_id ?? ''),
-    status: item.status, priority: item.priority, due_date: item.due_date, due_time: item.due_time,
+    status: item.status, priority: item.priority, start_date: item.start_date ?? '', due_date: item.due_date, due_time: item.due_time,
     alarm: alarmChoice(item), alarm_at: item.effective_alarm_at, description: item.description,
   };
 }
@@ -1216,6 +1227,12 @@ async function saveField(field) {
     return;
   }
   if (value === field.dataset.saved) return;
+  if ((key === 'start_date' && value > item.due_date)
+      || (key === 'due_date' && item.start_date && item.start_date > value)) {
+    field.value = field.dataset.saved;
+    notify('시작일은 마감일보다 늦을 수 없어요.');
+    return;
+  }
   field.dataset.saved = value;
   await patchItem(item.id, fieldPatch(key, value, item));
 }
@@ -1236,7 +1253,7 @@ function commentPreview(entry) {
 
 function updateFeedPreview(id) {
   const item = findItem(id);
-  if (state.view !== 'calendar' || item?.due_date !== state.selectedDate) return;
+  if (state.view !== 'calendar' || !item || !itemCoversDate(item, state.selectedDate)) return;
   const row = $('view').querySelector(`[data-slot="feed"][data-item="${id}"]`);
   if (!row) return;
   const entry = commentCache.get(id);
@@ -1249,7 +1266,7 @@ function updateFeedPreview(id) {
   if (retry) retry.hidden = !entry?.failed;
   const total = $('feedCommentTotal');
   if (total) total.textContent = filtered().reduce((sum, i) =>
-    sum + (i.due_date === state.selectedDate ? i.comment_count || 0 : 0), 0);
+    sum + (itemCoversDate(i, state.selectedDate) ? i.comment_count || 0 : 0), 0);
 }
 
 function loadComments(id) {
@@ -1287,7 +1304,7 @@ function addComment(comment) {
   if (item) setCommentCount(id, (item.comment_count || 0) + 1);
   commentCache.delete(id);
   const drawerOpen = id === state.itemId && $('drawer').open;
-  const visibleInFeed = state.view === 'calendar' && item?.due_date === state.selectedDate;
+  const visibleInFeed = state.view === 'calendar' && item && itemCoversDate(item, state.selectedDate);
   if (drawerOpen || visibleInFeed) loadComments(id);
   if (!drawerOpen || state.comments.some(c => c.id === comment.id)) return;
   state.comments = [...state.comments, comment];
@@ -1356,7 +1373,7 @@ async function deleteItem(button) {
 // ---------- 일정 알람 배너 ----------
 
 function renderBanners(items) {
-  banners.innerHTML = items.slice(0, 4).map(i => `<div class="banner ${i.category}">${tag(i.category)}<strong>${esc(i.title)}</strong><small>${esc(i.project)} · 마감 ${shortDate(i.due_date)} ${esc(i.due_time)} · ${countdown(i.due_date)}</small>
+  banners.innerHTML = items.slice(0, 4).map(i => `<div class="banner ${i.category}">${tag(i.category)}<strong>${esc(i.title)}</strong><small>${esc(i.project)} · 마감 ${itemDates(i)} ${esc(i.due_time)} · ${countdown(i.due_date)}</small>
  <div class="actions"><button class="btn primary" data-ack="${i.id}">${icon('check')}확인</button><button class="btn" data-item-snooze="${i.id}">5분 뒤</button><button class="btn" data-item="${i.id}">일정 열기</button></div></div>`).join('')
     + (items.length > 4 ? `<div class="banner"><small>일정 알람 ${items.length - 4}건이 더 있어요.</small></div>` : '');
 }
@@ -1728,7 +1745,7 @@ document.addEventListener('click', event => {
     const item = findItem(id);
     if (!item) return;
     drawerOrigin = { id, slot: d.slot };
-    if (d.slot === 'calendar') { selectDate(item.due_date); renderView(); }
+    if (d.slot === 'calendar') { selectDate(d.calendarDate); renderView(); }
     openDrawer(id);
   } else if (d.retryComments) loadComments(Number(d.retryComments));
   else if (d.moreLane) { state.laneLimit[d.moreLane] = (state.laneLimit[d.moreLane] || PAGE) + PAGE; renderView(); }

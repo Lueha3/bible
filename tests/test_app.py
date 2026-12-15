@@ -154,6 +154,30 @@ class ItemApiTest(ServerCase):
             self.api("GET", "/api/items/%d" % item["id"], expect=404)
         self.assertEqual(len(self.api("GET", "/api/items")["items"]), 13)
 
+    def test_schedule_range(self):
+        item = self.new_item(start_date="2026-12-15", due_date="2026-12-20")
+        url = "/api/items/%d" % item["id"]
+        self.assertEqual(item["start_date"], "2026-12-15")
+        self.assertEqual(Database(self.db_path).get_item(item["id"])["start_date"], "2026-12-15")
+        updated = self.api("PATCH", url, {"start_date": "2026-12-16"})["item"]
+        self.assertEqual(updated["start_date"], "2026-12-16")
+        self.api("PATCH", url, {"start_date": "2026-12-21"}, expect=400)
+        self.api("PATCH", url, {"due_date": "2026-12-15"}, expect=400)
+        self.assertEqual(self.api("GET", url)["item"]["start_date"], "2026-12-16")
+        self.assertIsNone(self.api("PATCH", url, {"start_date": ""})["item"]["start_date"])
+        self.assertIsNone(self.api("PATCH", url, {"start_date": "2026-12-20"})["item"]["start_date"])
+        self.api("PATCH", url, {"start_date": "2026-12-16"})
+        self.assertIsNone(self.api("PATCH", url, {"due_date": "2026-12-16"})["item"]["start_date"])
+
+    def test_schedule_range_create_validation(self):
+        body = {"title": "기간 일정", "category": "dev", "due_date": "2026-12-20"}
+        for start in ("2026-12-21", "2026-02-30", "20261215", False):
+            with self.subTest(start=start):
+                self.api("POST", "/api/items", {**body, "start_date": start}, expect=400)
+        for start in ("", None, "2026-12-20"):
+            with self.subTest(start=start):
+                self.assertIsNone(self.new_item(**body, start_date=start)["start_date"])
+
     def test_filters(self):
         def titles(query):
             return [i["title"] for i in self.api("GET", "/api/items?" + query)["items"]]
@@ -649,7 +673,8 @@ class _FakeCursor:
         server.statements.append(sql)
         self.rows = []
         if "to_regclass" in sql:
-            self.rows = [{"reg": "sync_state" if server.ready else None}]
+            self.rows = [{"reg": "sync_state" if server.ready else None,
+                          "start_date": "start_date" if server.ready else None}]
         elif sql.startswith("CREATE TABLE IF NOT EXISTS sync_state"):
             conn.pending_ready = True
         elif sql.startswith("UPDATE sync_state"):
