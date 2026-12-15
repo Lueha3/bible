@@ -167,7 +167,7 @@ class IconTest(unittest.TestCase):
         self.assertEqual(icons["/icon-maskable-512.png"]["purpose"], "maskable")
         self.assertEqual({icons[s]["purpose"] for s in ("/icon.svg", "/icon-192.png", "/icon-512.png")}, {"any"})
         sw = (STATIC / "sw.js").read_text()
-        self.assertIn("const CACHE = 'jenfloxplan-v14';", sw)
+        self.assertIn("const CACHE = 'jenfloxplan-v15';", sw)
         self.assertIn("'/push.js'", sw)
         for needle in ("addEventListener('push'", "showNotification(title", "icon: '/icon-192.png'",
                        "badge: '/icon-192.png'", "'pushsubscriptionchange'", "/?alarm=verse"):

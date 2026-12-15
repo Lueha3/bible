@@ -1319,7 +1319,8 @@ textarea.input { resize: vertical; min-height: 82px; }
   .m-month .m-nav { width: 40px; height: 44px; color: var(--ink); }
   .m-month .m-nav:hover { background: none; }
   .m-month .m-nav svg { width: 18px; height: 18px; }
-  .m-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); padding: 0 12px; }
+  .m-grid { --m-week-line: #F0F0F2; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); padding: 0 12px; }
+  .m-grid::after { content: ""; grid-column: 1 / -1; height: 1px; background: var(--m-week-line); }
   .m-dow { display: grid; place-items: center; height: 26px; color: var(--m-gray); font-size: 12px; font-weight: 550; }
   /* 위 4px → 30px 숫자 원 → (기간 막대 영역 6L−2px, 위아래 4px·2px 간격) → 2px → 10px 점·체크 = --base.
      --base는 기간 일정이 없는 주 46px, 있는 주 48 + 6L px. 같은 주의 7칸은 같은 L을 받는다.
@@ -1328,7 +1329,7 @@ textarea.input { resize: vertical; min-height: 82px; }
     --stk: clamp(32px, 10.25vw, 40px);
     --base: 46px;
     position: relative; isolation: isolate; min-width: 0; height: calc(var(--base) + 4px); display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
-    padding: 4px 0 0; border-radius: 10px;
+    padding: 3px 0 0; border-top: 1px solid var(--m-week-line);
   }
   .m-day.lanes-1 { --base: 54px; }
   .m-day.lanes-2 { --base: 60px; }
@@ -1343,6 +1344,7 @@ textarea.input { resize: vertical; min-height: 82px; }
   .m-dow.sun, .m-day.sun .m-num { color: var(--cutoff); }
   .m-dow.sat, .m-day.sat .m-num { color: var(--dev); }
   .m-day.outside .m-num { color: #B8B8B8; }
+  .m-day[aria-pressed=true] { background: #F5F5F7; }
   .m-day[aria-pressed=true] .m-num { box-shadow: inset 0 0 0 2px var(--ink); color: var(--ink); font-weight: 750; }
   .m-day[aria-current=date] .m-num { background: var(--ink); color: #FFFFFF; font-weight: 700; }
   .m-day[aria-current=date][aria-pressed=true] .m-num { box-shadow: inset 0 0 0 1px #FFFFFF, 0 0 0 1px #FFFFFF, 0 0 0 2.5px var(--ink); }
