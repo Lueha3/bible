@@ -167,7 +167,7 @@ class IconTest(unittest.TestCase):
         self.assertEqual(icons["/icon-maskable-512.png"]["purpose"], "maskable")
         self.assertEqual({icons[s]["purpose"] for s in ("/icon.svg", "/icon-192.png", "/icon-512.png")}, {"any"})
         sw = (STATIC / "sw.js").read_text()
-        self.assertIn("const CACHE = 'jenfloxplan-v13';", sw)
+        self.assertIn("const CACHE = 'jenfloxplan-v14';", sw)
         self.assertIn("'/push.js'", sw)
         for needle in ("addEventListener('push'", "showNotification(title", "icon: '/icon-192.png'",
                        "badge: '/icon-192.png'", "'pushsubscriptionchange'", "/?alarm=verse"):
@@ -688,6 +688,10 @@ class CronTest(PushEnv, ServerCase):
         deliver.default = 201
         self.assertEqual(push.send_verse(self.db, kst("2026-12-13T07:10"))["sent"], 1)
         self.assertEqual(push.send_verse(self.db, kst("2026-12-13T07:15")), {"skipped": "already_sent"})
+        # 장 전문(verses)은 앱에서 읽고, 푸시는 대표 구절 한 줄만 보낸다.
+        payload = deliver.calls[-1]["payload"]
+        self.assertEqual(payload["body"], proverbs.READINGS[0]["verse"])
+        self.assertNotIn(proverbs.READINGS[0]["verses"][0], payload["body"])
 
     def test_partial_summary_failure_only_retries_failed_member(self):
         deliver = self.enable_push()
