@@ -805,12 +805,58 @@ function hostNotices() {
 }
 
 function show(dialog) {
+  // 내용이 빈 dialog를 모달로 열면 iOS에서 클릭이 모두 막힌 흰 화면이 된다.
+  if (!dialog || !dialog.innerHTML.trim()) return;
   if (!dialog.open) {
-    dialog.showModal();
-    dialogStack.push(dialog);
+    try {
+      dialog.showModal();
+    } catch {
+      const index = dialogStack.indexOf(dialog);
+      if (index >= 0) dialogStack.splice(index, 1);
+      hostNotices();
+      return;
+    }
   }
+  if (!dialogStack.includes(dialog)) dialogStack.push(dialog);
   hostNotices();
 }
+
+/** 자동 알람이 덮어쓰면 안 되는 편집·설정 모달. */
+const BUSY_DIALOGS = ['drawer', 'entry', 'settings', 'access', 'mobileSheet'];
+const AUTO_READING_MODES = new Set(['alarm', 'missed', 'snooze']);
+let pendingAutoReading = null;
+
+function busyDialogOpen() {
+  return BUSY_DIALOGS.some(id => $(id)?.open);
+}
+
+/** 보류해 둔 자동 알람을 바쁜 모달이 모두 닫힌 뒤에 연다. */
+function flushPendingReading() {
+  if (!pendingAutoReading || busyDialogOpen() || !state.ready) return;
+  const options = pendingAutoReading;
+  pendingAutoReading = null;
+  openReading(options);
+}
+
+/** iOS 복귀 시 내용이 비었거나 크기가 0인 채 열려 있는 모달(먹통 화면)을 닫는다. */
+function recoverDialogs() {
+  let fixed = false;
+  for (const dialog of document.querySelectorAll('dialog[open]')) {
+    if (dialog.id === 'access') continue;
+    const rect = dialog.getBoundingClientRect();
+    if (!dialog.innerHTML.trim() || rect.width === 0 || rect.height === 0) {
+      try { dialog.close(); } catch { dialog.removeAttribute('open'); }
+      const index = dialogStack.indexOf(dialog);
+      if (index >= 0) dialogStack.splice(index, 1);
+      fixed = true;
+    }
+  }
+  for (let i = dialogStack.length - 1; i >= 0; i -= 1) if (!dialogStack[i].open) dialogStack.splice(i, 1);
+  hostNotices();
+  if (fixed) flushPendingReading();
+}
+window.addEventListener('pageshow', recoverDialogs);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) recoverDialogs(); });
 
 document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('close', () => {
   if (dialog.open) return; // 닫히자마자 다시 열린 경우
@@ -830,6 +876,7 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
   if (dialog.id === 'alarm') { state.reading = null; stopFlash(); }
   // 입장 코드 창은 코드를 확인하기 전에는 닫히지 않는다(브라우저가 Esc로 강제로 닫은 경우 포함).
   if (dialog.id === 'access' && accessResolve) queueMicrotask(() => { if (accessResolve) show(dialog); });
+  if (BUSY_DIALOGS.includes(dialog.id)) queueMicrotask(flushPendingReading);
 }));
 $('access').addEventListener('cancel', event => event.preventDefault());
 
@@ -845,6 +892,12 @@ function notify(message, duration = 2600) {
 /** mode: alarm | missed | snooze | test | open, day를 주면 달력의 해당 날짜를 연다. */
 function openReading({ mode = 'open', day = null, blocked = false } = {}) {
   if (!state.ready) return;
+  // 자동 알람은 편집 중인 모달을 덮어쓰지 않고, 그 모달이 닫힐 때 연다(직접 연 'open'·'test'는 즉시).
+  if (AUTO_READING_MODES.has(mode) && busyDialogOpen()) {
+    pendingAutoReading = { mode, day, blocked };
+    return;
+  }
+  if (pendingAutoReading && mode !== 'test') pendingAutoReading = null;
   const d = state.devotional;
   const entry = day && state.calendar.days[day - 1];
   const isToday = !entry || entry.state === 'today';
@@ -1854,10 +1907,15 @@ if (mobileQuery.addEventListener) mobileQuery.addEventListener('change', onViewp
 $('icons').innerHTML = Object.entries(iconPaths).map(([name, path]) => `<symbol id="i-${name}" viewBox="0 0 24 24">${path}</symbol>`).join('');
 document.querySelectorAll('[data-i]').forEach(element => { element.outerHTML = icon(element.dataset.i); });
 
+let pendingNotificationTarget = null;
+
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
   navigator.serviceWorker.addEventListener('message', event => {
-    if (event.data?.type === 'notification-click' && state.ready) openTarget(event.data.target);
+    if (event.data?.type !== 'notification-click') return;
+    // 부팅 검증 전에 도착한 알림 클릭은 버리지 않고 start()가 끝난 뒤 연다.
+    if (state.ready) openTarget(event.data.target);
+    else pendingNotificationTarget = event.data.target || {};
   });
 }
 
@@ -1884,6 +1942,11 @@ if ('serviceWorker' in navigator) {
   if (params.has('item') || params.has('alarm')) {
     openTarget({ item: params.get('item'), alarm: params.get('alarm') });
     history.replaceState(null, '', '/');
+  }
+  if (pendingNotificationTarget) {
+    const target = pendingNotificationTarget;
+    pendingNotificationTarget = null;
+    openTarget(target);
   }
   // 4) 휴대폰 알림: 공개키를 미리 받아 두고(클릭 뒤 바로 권한 요청), 이 기기 구독을 현재 팀원과 맞춘다.
   loadPushConfig(api).catch(() => {}).finally(() => resyncPush());

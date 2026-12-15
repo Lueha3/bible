@@ -164,7 +164,7 @@ class IconTest(unittest.TestCase):
         self.assertEqual(icons["/icon-maskable-512.png"]["purpose"], "maskable")
         self.assertEqual({icons[s]["purpose"] for s in ("/icon.svg", "/icon-192.png", "/icon-512.png")}, {"any"})
         sw = (STATIC / "sw.js").read_text()
-        self.assertIn("const CACHE = 'jenfloxplan-v7';", sw)
+        self.assertIn("const CACHE = 'jenfloxplan-v8';", sw)
         self.assertIn("'/push.js'", sw)
         for needle in ("addEventListener('push'", "showNotification(title", "icon: '/icon-192.png'",
                        "badge: '/icon-192.png'", "'pushsubscriptionchange'", "/?alarm=verse"):
@@ -172,6 +172,27 @@ class IconTest(unittest.TestCase):
         vercel = json.loads((ROOT / "vercel.json").read_text())
         self.assertEqual(vercel["crons"], [{"path": "/api/cron/daily", "schedule": "0 22 * * *"}])
         self.assertIn("pywebpush==1.14.1", (ROOT / "requirements.txt").read_text())
+
+    def test_notificationclick_posts_before_focus_and_tolerates_rejection(self):
+        sw = (STATIC / "sw.js").read_text()
+        handler = sw[sw.index("addEventListener('notificationclick'"):]
+        handler = handler[:handler.index("\n});") + 4]
+        post = handler.index("postMessage({ type: 'notification-click', target })")
+        focus = handler.index("try { await windows[0].focus(); } catch")
+        self.assertLess(post, focus)
+        self.assertIn("try { await self.clients.openWindow(targetUrl(target)); } catch", handler)
+        # 기존 창이 있으면 openWindow를 호출하지 않는다.
+        self.assertLess(focus, handler.index("} else {"))
+        self.assertLess(handler.index("} else {"), handler.index("openWindow("))
+
+    def test_fetch_cache_timeout_and_offline_html(self):
+        sw = (STATIC / "sw.js").read_text()
+        self.assertIn("const CACHE_TIMEOUT = 2500;", sw)
+        self.assertIn("Promise.race([", sw)
+        self.assertIn("navigate ? offlineResponse() : Response.error()", sw)
+        offline = sw[sw.index("const OFFLINE_HTML"):sw.index("function offlineResponse")]
+        self.assertIn('<a href="/">다시 불러오기</a>', offline)
+        self.assertNotIn("<script", offline)
 
 
 class IconServeTest(ServerCase):

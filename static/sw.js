@@ -1,10 +1,31 @@
 'use strict';
 // 화면 파일은 캐시에서 즉시 응답하고, 페이지를 열 때마다 백그라운드에서 전체를 새로 받아
 // 모두 성공했을 때만 한꺼번에 교체한다. API는 절대 캐시하지 않는다.
-const CACHE = 'jenfloxplan-v7';
+const CACHE = 'jenfloxplan-v8';
 const KEEP_PREFIX = 'jenfloxplan-snapshot-'; // app.js의 bootstrap 스냅샷 캐시
 const SHELL = ['/', '/styles.css', '/app.js', '/alarm.js', '/push.js', '/manifest.json', '/icon.svg'];
 const REFRESH_GAP = 30000;
+const CACHE_TIMEOUT = 2500; // iOS 캐시 스토리지가 멈추면 이 시간 뒤 네트워크로 넘어간다.
+
+// 캐시·네트워크 모두 실패한 화면 이동용. 주소창 없는 iOS 홈 화면 앱이 영구 흰 화면이 되지 않게 한다(인라인 스크립트 없음).
+const OFFLINE_HTML = `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>JenfloxPlan</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,system-ui,sans-serif;background:#F6F6F6;color:#222}
+main{text-align:center;padding:24px}h1{font-size:19px;margin:0 0 8px}p{color:#666;margin:0 0 20px;font-size:14px}
+a{display:inline-block;padding:12px 20px;border-radius:10px;background:#222;color:#fff;text-decoration:none;font-weight:600}</style></head>
+<body><main><h1>연결할 수 없어요</h1><p>인터넷 연결을 확인한 뒤 다시 불러와 주세요.</p><a href="/">다시 불러오기</a></main></body></html>`;
+
+function offlineResponse() {
+  return new Response(OFFLINE_HTML, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+}
+
+/** cache.match가 iOS에서 응답 없이 멈추는 경우를 대비해 시간 제한을 둔다. */
+function matchWithTimeout(cache, key) {
+  return Promise.race([
+    cache.match(key).catch(() => undefined),
+    new Promise(resolve => setTimeout(() => resolve(undefined), CACHE_TIMEOUT)),
+  ]);
+}
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -46,16 +67,23 @@ self.addEventListener('fetch', event => {
   const key = url.pathname;
   if (!SHELL.includes(key)) return;
   if (event.request.mode === 'navigate') event.waitUntil(refreshShell());
+  const navigate = event.request.mode === 'navigate';
   event.respondWith((async () => {
-    const cache = await caches.open(CACHE);
-    const cached = await cache.match(key);
-    if (cached) return cached;
+    let cache = null;
+    try {
+      cache = await Promise.race([
+        caches.open(CACHE),
+        new Promise(resolve => setTimeout(() => resolve(null), CACHE_TIMEOUT)),
+      ]);
+      const cached = cache && await matchWithTimeout(cache, key);
+      if (cached) return cached;
+    } catch { /* 캐시 실패: 네트워크로 */ }
     try {
       const response = await fetch(event.request);
-      if (response.ok) event.waitUntil(cache.put(key, response.clone()));
+      if (response.ok && cache) event.waitUntil(cache.put(key, response.clone()).catch(() => {}));
       return response;
     } catch {
-      return Response.error();
+      return navigate ? offlineResponse() : Response.error();
     }
   })());
 });
@@ -91,11 +119,12 @@ self.addEventListener('notificationclick', event => {
   const target = event.notification.data || {};
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    if (windows.length) {
-      await windows[0].focus();
+    if (windows.length > 0) {
+      // 메시지를 먼저 보낸다: iOS WebKit은 focus()를 거부(reject)할 수 있다(Bug 252544).
       windows[0].postMessage({ type: 'notification-click', target });
+      try { await windows[0].focus(); } catch { /* iOS: 포커스 거부는 무시 */ }
     } else {
-      await self.clients.openWindow(targetUrl(target));
+      try { await self.clients.openWindow(targetUrl(target)); } catch { /* 열 수 없는 환경 */ }
     }
   })());
 });

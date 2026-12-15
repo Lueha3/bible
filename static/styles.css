@@ -1106,7 +1106,7 @@ textarea.input { resize: vertical; min-height: 82px; }
 .entry.access p { color: var(--muted); margin: 4px 0 14px; }
 .entry.access .access-error { color: var(--cutoff); min-height: 1.5em; margin: 8px 0 0; font-size: 13px; }
 /* 코드 확인 전에는 뒤의 일정 화면이 비치지 않게 가린다. */
-#access::backdrop { background: #FFFFFF; }
+#access::backdrop { background: #F6F6F6; }
 
 /* ======================================================================
    모바일 v6 (≤600px) — docs/mobile-mockup.html 기준
@@ -1346,12 +1346,13 @@ textarea.input { resize: vertical; min-height: 82px; }
     padding: 26px 20px max(24px, env(safe-area-inset-bottom, 0px));
     overscroll-behavior: contain;
   }
-  dialog.m-sheet[open], dialog.drawer[open], dialog.entry[open]:not(.access), dialog.alarm-dialog[open] { animation: m-sheet-up 200ms ease-out; }
+  /* iOS WebKit은 top-layer <dialog>의 transform 애니메이션 중 내부를 빈 흰 화면으로 그리고 터치를 잠근다. 모바일은 애니메이션 없이 연다. */
+  dialog[open], dialog.m-sheet[open], dialog.drawer[open], dialog.entry[open], dialog.alarm-dialog[open], .drawer[open] { animation: none; }
   dialog.m-sheet::before, dialog.drawer::before, dialog.entry:not(.access)::before, dialog.alarm-dialog::before {
     content: ""; position: absolute; top: 8px; left: calc(50% - 18px); width: 36px; height: 4px; border-radius: 2px; background: #DDDDDD;
   }
   dialog::backdrop { background: rgb(0 0 0 / 25%); }
-  #access::backdrop { background: #FFFFFF; }
+  #access::backdrop { background: #F6F6F6; }
   dialog .close { top: 14px; right: 10px; width: 40px; height: 40px; color: var(--ink); }
   dialog .btn { min-height: 44px; padding-inline: 14px; font-size: 14px; border-radius: 10px; }
   dialog .actions { gap: 8px; }
@@ -1404,9 +1405,4 @@ textarea.input { resize: vertical; min-height: 82px; }
   .m-agenda-head h2 { font-size: 17px; }
   .m-line { gap: 6px; }
   dialog.m-sheet, dialog.drawer, dialog.entry:not(.access), dialog.alarm-dialog { padding-inline: 14px; }
-}
-
-@keyframes m-sheet-up {
-  from { opacity: .6; transform: translateY(24px); }
-  to { opacity: 1; transform: translateY(0); }
 }
