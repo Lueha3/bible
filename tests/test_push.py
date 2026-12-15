@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -24,7 +25,7 @@ os.environ["SELAHPLAN_QUIET"] = "1"
 
 import server  # noqa: E402
 from app import db as db_mod  # noqa: E402
-from app import proverbs, push  # noqa: E402
+from app import proverbs, push, stickers  # noqa: E402
 from app.db import Database, ValidationError  # noqa: E402
 from test_app import ServerCase, kst  # noqa: E402
 
@@ -156,7 +157,9 @@ class IconTest(unittest.TestCase):
                     '<meta name="mobile-web-app-capable" content="yes">',
                     '<meta name="apple-mobile-web-app-status-bar-style" content="default">',
                     '<meta name="apple-mobile-web-app-title" content="JenfloxPlan">',
-                    '<link rel="modulepreload" href="/push.js">'):
+                    '<link rel="modulepreload" href="/push.js">',
+                    '<link rel="modulepreload" href="/stickers.js">',
+                    '<dialog class="entry sticker-dialog" id="stickerDialog" aria-labelledby="stickerDialogTitle"></dialog>'):
             self.assertIn(tag, html)
         manifest = json.loads((STATIC / "manifest.json").read_text())
         self.assertEqual(manifest["id"], "/")
@@ -164,7 +167,7 @@ class IconTest(unittest.TestCase):
         self.assertEqual(icons["/icon-maskable-512.png"]["purpose"], "maskable")
         self.assertEqual({icons[s]["purpose"] for s in ("/icon.svg", "/icon-192.png", "/icon-512.png")}, {"any"})
         sw = (STATIC / "sw.js").read_text()
-        self.assertIn("const CACHE = 'jenfloxplan-v11';", sw)
+        self.assertIn("const CACHE = 'jenfloxplan-v12';", sw)
         self.assertIn("'/push.js'", sw)
         for needle in ("addEventListener('push'", "showNotification(title", "icon: '/icon-192.png'",
                        "badge: '/icon-192.png'", "'pushsubscriptionchange'", "/?alarm=verse"):
@@ -172,6 +175,59 @@ class IconTest(unittest.TestCase):
         vercel = json.loads((ROOT / "vercel.json").read_text())
         self.assertEqual(vercel["crons"], [{"path": "/api/cron/daily", "schedule": "0 22 * * *"}])
         self.assertIn("pywebpush==1.14.1", (ROOT / "requirements.txt").read_text())
+
+    def test_service_worker_sticker_cache(self):
+        sw = (STATIC / "sw.js").read_text()
+        self.assertIn("const STICKER_CACHE = 'jenfloxplan-stickers-v1';", sw)
+        shell = sw[sw.index("const SHELL = ["):]
+        shell = shell[:shell.index("];") + 2]
+        self.assertIn("'/stickers.js'", shell)
+        self.assertNotIn(".png", shell)  # 스티커 PNG 65장은 셸 설치에 넣지 않는다(처음 쓸 때 한 장씩)
+        self.assertIn("key !== CACHE && key !== STICKER_CACHE && !key.startsWith(KEEP_PREFIX)", sw)
+        # 서비스 워커의 경로 규칙이 서버의 스티커 경로와 같은 집합을 고른다.
+        literal = re.search(r"const STICKER_PATH = /(.+)/;", sw).group(1).replace("\\/", "/")
+        pattern = re.compile(literal)
+        for key in stickers.KEYS:
+            self.assertTrue(pattern.search("/stickers/%s/%s.png" % (stickers.VERSION, key)), key)
+        for path in ("/stickers/v2/cat-01.png", "/stickers/v1/cat-1.png", "/stickers/v1/cat-01.png.js",
+                     "/x/stickers/v1/cat-01.png", "/stickers/v1/Cat-01.png"):
+            self.assertIsNone(pattern.search(path), path)
+        handler = sw[sw.index("async function stickerResponse"):sw.index("self.addEventListener('install'")]
+        self.assertIn("caches.open(STICKER_CACHE)", handler)
+        self.assertIn("matchWithTimeout(cache, key)", handler)
+        self.assertIn("response.status === 200 && type.includes('image/png')", handler)
+        self.assertIn("cache.put(key, response.clone())", handler)
+        self.assertIn("return Response.error();", handler)
+        fetch = sw[sw.index("self.addEventListener('fetch'"):]
+        self.assertLess(fetch.index("STICKER_PATH.test(key)"), fetch.index("if (!SHELL.includes(key)) return;"))
+
+    def test_frontend_sticker_wiring(self):
+        app = (STATIC / "app.js").read_text()
+        css = (STATIC / "styles.css").read_text()
+        html = (STATIC / "index.html").read_text()
+        self.assertIn("from './stickers.js';", app)
+        busy = re.search(r"const BUSY_DIALOGS = \[(.*?)\];", app).group(1)
+        self.assertIn("'stickerDialog'", busy)
+        self.assertIn("'mobileSheet'", busy)
+        # CSP(default-src 'self'): 인라인 onerror 대신 캡처 단계 리스너로 실패 이미지를 처리한다.
+        self.assertIsNone(re.search(r"""\bon(error|load)\s*=\s*["'\\$]""", app + html))  # 인라인 처리기 속성 없음
+        self.assertIn("document.addEventListener('error', event => {", app)
+        self.assertIn("}, true);", app[app.index("document.addEventListener('error'"):])
+        self.assertIn("jfp_recent_stickers_", app)
+        self.assertIn("on('day_sticker_updated'", app)
+        self.assertIn("on('day_sticker_deleted'", app)
+        self.assertIn("data.day_stickers ?? []", app)
+        self.assertIn('aria-controls="commentStickerPicker"', app)
+        form = app[app.index('<form id="commentForm"'):]
+        form = form[:form.index("</form>")]
+        self.assertNotIn("required", form)  # 스티커만 보낼 수 있다
+        self.assertIn('data-action="day-sticker"', app)
+        self.assertNotIn("showModal", app[app.index("function toggleCommentPicker"):app.index("function pickCommentSticker")])
+        self.assertIn("container: daycell / inline-size;", css)
+        self.assertIn("@container daycell (width < 51px)", css)
+        self.assertIn("max-height: min(320px, 45dvh)", css)
+        daycell_rules = re.findall(r"\.daycell\s*\{([^}]*)\}", css)
+        self.assertFalse(any("contain:" in rule or "overflow" in rule for rule in daycell_rules))
 
     def test_notificationclick_posts_before_focus_and_tolerates_rejection(self):
         sw = (STATIC / "sw.js").read_text()
@@ -351,6 +407,16 @@ class PushModuleTest(PushEnv, unittest.TestCase):
             self.assertTrue(push.enabled())
             self.assertEqual(push.subject(), "mailto:admin@jenflox-plan.vercel.app")
 
+    def test_comment_body_with_stickers(self):
+        self.assertEqual(push.comment_body({"body": "확인했어요"}), "확인했어요")
+        self.assertEqual(push.comment_body({"body": "(스티커) 여우·메롱", "sticker": "fox-04"}), "(스티커) 여우·메롱")
+        self.assertEqual(push.comment_body({"body": "좋아요", "sticker": "cat-03"}), "좋아요 (스티커)")
+        self.assertEqual(push.comment_body({"body": "좋아요", "sticker": "dog-01"}), "좋아요")  # 미등록 키는 무시
+        self.assertEqual(push.comment_body({"body": None, "sticker": None}), "")
+        message = push.comment_message({"id": 7, "title": "편집"},
+                                       {"member_name": "기획", "body": "좋아요", "sticker": "owl-01"})
+        self.assertEqual((message["body"], message["tag"], message["data"]), ("좋아요 (스티커)", "comment-7", {"item": 7}))
+
     def test_payload_shape_and_body_limit(self):
         payload = json.loads(push.build_payload({"title": "t", "body": "가" * 500, "tag": "x", "data": {"item": 3}}))
         self.assertEqual(set(payload), {"title", "body", "tag", "data"})
@@ -478,6 +544,27 @@ class PushApiTest(PushEnv, ServerCase):
         self.api("POST", "/api/items/%d/comments" % item["id"], {"member_id": 2, "body": "확인했어요"}, 201)
         self.assertEqual(deliver.endpoints(), sorted([sub_data(1)["endpoint"], sub_data(3)["endpoint"]]))
         self.assertEqual(deliver.calls[0]["payload"]["data"], {"item": item["id"]})
+
+    def test_sticker_comment_push_body(self):
+        deliver = self.enable_push()
+        self.db.upsert_push_subscription(sub_data(1, member_id=1))
+        item = self.new_item(created_by=2, assignee_id=2)
+        deliver.calls.clear()
+        path = "/api/items/%d/comments" % item["id"]
+        self.api("POST", path, {"member_id": 2, "sticker": "fox-04"}, 201)
+        self.api("POST", path, {"member_id": 2, "body": "확인했어요", "sticker": "cat-01"}, 201)
+        self.api("POST", path, {"member_id": 2, "body": "텍스트만"}, 201)
+        bodies = [c["payload"]["body"] for c in deliver.calls]
+        self.assertEqual(bodies, ["(스티커) 여우·메롱", "확인했어요 (스티커)", "텍스트만"])
+        self.assertTrue(all(c["payload"]["title"].startswith("기획님의 댓글") for c in deliver.calls))
+
+    def test_day_sticker_sends_no_push(self):
+        deliver = self.enable_push()
+        self.db.upsert_push_subscription(sub_data(1, member_id=1))
+        self.db.upsert_push_subscription(sub_data(2))
+        self.api("PUT", "/api/day-stickers/2026-12-13", {"sticker": "hamster-03", "member_id": 2})
+        self.api("DELETE", "/api/day-stickers/2026-12-13")
+        self.assertEqual(deliver.calls, [])
 
     def test_slow_push_does_not_delay_api(self):
         deliver = self.enable_push()
@@ -654,8 +741,9 @@ class CronTest(PushEnv, ServerCase):
 # ---------- 6. 구버전 PostgreSQL 마이그레이션 ----------
 
 class _PgState:
-    def __init__(self, tables, rev, start_date):
+    def __init__(self, tables, rev, start_date, sticker=True):
         self.start_date = start_date
+        self.sticker = sticker
         self.tables = set(tables)
         self.rev = rev
         self.statements = []
@@ -676,7 +764,11 @@ class _PgCursor:
         if "to_regclass" in sql:
             name = sql.split("'public.")[1].split("'")[0]
             self.rows = [{"reg": name if name in state.tables else None,
-                          "start_date": "start_date" if state.start_date else None}]
+                          "day_stickers": "day_stickers" if "day_stickers" in state.tables else None,
+                          "start_date": "start_date" if state.start_date else None,
+                          "sticker": "sticker" if state.sticker else None}]
+        elif sql.startswith("ALTER TABLE item_comments ADD COLUMN IF NOT EXISTS sticker"):
+            self.conn.pending_sticker = True
         elif sql.startswith("CREATE TABLE IF NOT EXISTS"):
             self.conn.pending_tables.add(sql.split()[5])
         elif sql.startswith("UPDATE sync_state"):
@@ -704,16 +796,20 @@ class _PgConn:
         self.autocommit = False
         self.closed = 0
         self.pending_tables = set()
+        self.pending_sticker = False
 
     def cursor(self, cursor_factory=None):
         return _PgCursor(self)
 
     def commit(self):
         self.state.tables |= self.pending_tables
+        self.state.sticker = self.state.sticker or self.pending_sticker
         self.pending_tables = set()
+        self.pending_sticker = False
 
     def rollback(self):
         self.pending_tables = set()
+        self.pending_sticker = False
 
     def close(self):
         self.closed = 1
@@ -735,9 +831,10 @@ class _PgDriver:
 class PgMigrationTest(unittest.TestCase):
     OLD_TABLES = ("members", "schedule_items", "item_comments", "devotional_settings", "devotional_checkins",
                   "sync_state")
+    CURRENT_TABLES = OLD_TABLES + ("day_stickers", "push_log", "push_subscriptions")
 
-    def make(self, tables, rev, start_date=True):
-        self.state = _PgState(tables, rev, start_date)
+    def make(self, tables, rev, start_date=True, sticker=True):
+        self.state = _PgState(tables, rev, start_date, sticker)
         patcher = mock.patch.object(db_mod, "_load_pg_driver",
                                     return_value=("psycopg2", _PgDriver(self.state), None))
         patcher.start()
@@ -765,23 +862,58 @@ class PgMigrationTest(unittest.TestCase):
         self.assertEqual((self.state.rev, db.get_rev()), (41, 41))
 
     def test_database_with_push_tables_gets_schedule_start_date(self):
-        db = self.make(self.OLD_TABLES + ("push_log", "push_subscriptions"), rev=41, start_date=False)
+        db = self.make(self.CURRENT_TABLES, rev=41, start_date=False)
         self.assertEqual(db.get_rev(), 41)
         self.assertEqual(db.get_rev(), 41)
         joined = "\n".join(self.state.statements)
-        self.assertEqual(joined.count("to_regclass"), 1)
+        self.assertEqual(sum("to_regclass" in s for s in self.state.statements), 1)  # 프로브 1회
         self.assertEqual(joined.count("ALTER TABLE schedule_items ADD COLUMN IF NOT EXISTS start_date TEXT"), 1)
 
+    def test_database_without_stickers_gets_day_stickers_and_comment_column(self):
+        db = self.make(self.OLD_TABLES + ("push_log", "push_subscriptions"), rev=19, sticker=False)
+        self.assertEqual(db.get_rev(), 19)
+        self.assertEqual(db.get_rev(), 19)
+        joined = "\n".join(self.state.statements)
+        probe = next(s for s in self.state.statements if "to_regclass" in s)
+        self.assertIn("to_regclass('public.day_stickers')", probe)
+        self.assertIn("table_name = 'item_comments' AND column_name = 'sticker'", probe)
+        self.assertEqual(sum("to_regclass" in s for s in self.state.statements), 1)  # 프로브 1회
+        self.assertEqual(joined.count("pg_advisory_xact_lock(7070707)"), 1)
+        self.assertEqual(joined.count("ALTER TABLE item_comments ADD COLUMN IF NOT EXISTS sticker TEXT"), 1)
+        self.assertIn("day_stickers", self.state.tables)
+        self.assertTrue(self.state.sticker)
+        creates = [s.split()[5] for s in self.state.statements if s.startswith("CREATE TABLE")]
+        self.assertLess(creates.index("day_stickers"), creates.index("push_log"))
+        self.assertEqual(creates[-1], "push_subscriptions")
+        self.assertNotIn("UPDATE sync_state", joined)
+        self.assertEqual(self.state.rev, 19)
+
+    def test_missing_comment_sticker_column_alone_triggers_migration(self):
+        db = self.make(self.CURRENT_TABLES, rev=5, sticker=False)
+        db.get_rev()
+        joined = "\n".join(self.state.statements)
+        self.assertEqual(joined.count("ALTER TABLE item_comments ADD COLUMN IF NOT EXISTS sticker TEXT"), 1)
+        self.assertTrue(self.state.sticker)
+        self.assertEqual(self.state.rev, 5)
+
+    def test_missing_day_stickers_alone_triggers_migration(self):
+        tables = tuple(t for t in self.CURRENT_TABLES if t != "day_stickers")
+        db = self.make(tables, rev=8)
+        db.get_rev()
+        self.assertIn("CREATE TABLE IF NOT EXISTS day_stickers", "\n".join(self.state.statements))
+        self.assertIn("day_stickers", self.state.tables)
+        self.assertEqual(self.state.rev, 8)
+
     def test_current_database_skips_migration(self):
-        db = self.make(self.OLD_TABLES + ("push_log", "push_subscriptions"), rev=3)
+        db = self.make(self.CURRENT_TABLES, rev=3)
         db.get_rev()
         db.get_rev()
         joined = "\n".join(self.state.statements)
-        self.assertEqual(joined.count("to_regclass"), 1)
+        self.assertEqual(sum("to_regclass" in s for s in self.state.statements), 1)  # 프로브 1회
         self.assertNotIn("CREATE", joined)
 
     def test_pg_upsert_serializes_cap_with_advisory_lock(self):
-        db = self.make(self.OLD_TABLES + ("push_log", "push_subscriptions"), rev=0)
+        db = self.make(self.CURRENT_TABLES, rev=0)
         try:
             db.upsert_push_subscription(sub_data(1))
         except Exception:

@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
-from app import proverbs, push
+from app import proverbs, push, stickers
 from app.db import EPHEMERAL_WARNING, ConflictError, Database, NotFoundError, ValidationError, _date
 from app.sse import Broker, format_event
 
@@ -33,6 +33,10 @@ CONTENT_TYPES = {
 }
 # 아이콘 PNG는 바뀔 일이 드물어 브라우저가 하루 동안 다시 묻지 않게 한다(나머지는 매번 재검증).
 LONG_CACHE_SUFFIXES = {".png": "public, max-age=86400"}
+# 스티커 PNG는 버전 폴더(v1)째로 바뀌므로 1년 동안 재검증하지 않는다(이 경로에만 적용).
+STICKER_PATH = re.compile(r"/stickers/%s/([a-z]+-[0-9]{2})\.png" % re.escape(stickers.VERSION))
+STICKER_CACHE = "public, max-age=31536000, immutable"
+_NUMERIC_ARG = re.compile(r"[0-9]{1,15}")
 PUSH_BUDGET = 0.8
 PUSH_TEST_BUDGET = 3.0
 PUSH_TEST_COOLDOWN = 10
@@ -139,6 +143,7 @@ def api_bootstrap(ctx):
         first = min(span["start_date"], day)
         last = max(span["end_date"], day)
         checkins = db.list_checkins(first, last)
+        day_stickers = db.list_day_stickers()
     today_checkins = [c for c in checkins if c["target_date"] == day]
     today = today_response(db, settings=settings, checkins=today_checkins)
     payload = {
@@ -148,6 +153,7 @@ def api_bootstrap(ctx):
         "calendar": calendar_response(db, settings=settings, checkins=checkins),
         "settings": settings,
         "checkins": today_checkins,
+        "day_stickers": day_stickers,
         "server_time": server_time(),
         "sync_mode": "poll" if os.environ.get("VERCEL") else "sse",
         "storage": db.backend,
@@ -225,6 +231,26 @@ def api_create_comment(ctx, item_id):
         if item:
             notify_phones(ctx.db, push.comment_message(item, comment), exclude_member_id=comment.get("member_id"))
     return 201, {"comment": comment}
+
+
+def api_list_day_stickers(ctx):
+    return 200, {"day_stickers": ctx.db.list_day_stickers()}
+
+
+def api_set_day_sticker(ctx, target_date):
+    # 날짜 스티커는 화면 장식이라 휴대폰 알림을 보내지 않는다.
+    day_sticker = ctx.db.set_day_sticker(target_date, ctx.body)
+    rev = ctx.db.last_write_rev()
+    ctx.publish("day_sticker_updated", {"day_sticker": day_sticker, "rev": rev})
+    return 200, {"day_sticker": day_sticker, "rev": rev}
+
+
+def api_delete_day_sticker(ctx, target_date):
+    date, deleted = ctx.db.delete_day_sticker(target_date)
+    rev = ctx.db.last_write_rev() if deleted else ctx.db.get_rev()
+    if deleted:
+        ctx.publish("day_sticker_deleted", {"date": date, "rev": rev})
+    return 200, {"deleted": deleted, "date": date, "rev": rev}
 
 
 def api_today(ctx):
@@ -327,6 +353,9 @@ ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in
     ("DELETE", r"/api/items/" + _ID, api_delete_item),
     ("GET", r"/api/items/" + _ID + "/comments", api_list_comments),
     ("POST", r"/api/items/" + _ID + "/comments", api_create_comment),
+    ("GET", r"/api/day-stickers", api_list_day_stickers),
+    ("PUT", r"/api/day-stickers/([^/]+)", api_set_day_sticker),
+    ("DELETE", r"/api/day-stickers/([^/]+)", api_delete_day_sticker),
     ("GET", r"/api/devotional/today", api_today),
     ("GET", r"/api/devotional/calendar", api_calendar),
     ("GET", r"/api/devotional/settings", api_settings),
@@ -420,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._dispatch()
 
-    do_HEAD = do_POST = do_PATCH = do_DELETE = do_GET
+    do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_GET
 
     def log_message(self, fmt, *args):
         if not os.environ.get("SELAHPLAN_QUIET"):
@@ -571,7 +600,9 @@ class Handler(BaseHTTPRequestHandler):
             context = Context(db, self._get_broker(), query, body, self.headers)
             if method != "GET":
                 db.clear_last_write_rev()
-            status, payload = handler(context, *map(int, match.groups()))
+            # 숫자 그룹(일정 id)만 정수로 바꾸고, 날짜 등 나머지는 문자열 그대로 넘겨 핸들러가 검증한다.
+            args = [int(g) if _NUMERIC_ARG.fullmatch(g) else g for g in match.groups()]
+            status, payload = handler(context, *args)
             extra = {}
             if method != "GET" and status < 400:
                 rev = db.last_write_rev()
@@ -598,11 +629,17 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True, **job(self._get_db())})
 
     def _serve_static(self, url_path):
+        sticker = url_path.startswith("/stickers/")
+        if sticker:
+            # 원본 경로를 엄격히 맞춘 뒤 등록된 키만 허용하고, resolve_static으로 한 번 더 막는다.
+            match = STICKER_PATH.fullmatch(url_path)
+            if not match or match.group(1) not in stickers.KEY_SET:
+                raise HTTPError(404, "파일을 찾을 수 없습니다.")
         path = resolve_static(url_path)
         if not path:
             raise HTTPError(404, "파일을 찾을 수 없습니다.")
         headers = {
-            "Cache-Control": LONG_CACHE_SUFFIXES.get(path.suffix, "no-cache"),
+            "Cache-Control": STICKER_CACHE if sticker else LONG_CACHE_SUFFIXES.get(path.suffix, "no-cache"),
             "Content-Security-Policy": CSP,
             "Referrer-Policy": "same-origin",
         }

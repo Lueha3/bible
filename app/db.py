@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from app import proverbs
+from app import proverbs, stickers
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "selahplan.db"
 VERCEL_TMP_DB = Path("/tmp/selahplan.db")
@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS item_comments (
     item_id INTEGER NOT NULL REFERENCES schedule_items(id) ON DELETE CASCADE,
     member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
     body TEXT NOT NULL,
+    sticker TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS devotional_settings (
@@ -85,6 +86,12 @@ CREATE TABLE IF NOT EXISTS devotional_checkins (
 CREATE TABLE IF NOT EXISTS sync_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     rev INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS day_stickers (
+    target_date TEXT PRIMARY KEY,
+    sticker TEXT NOT NULL,
+    member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
+    updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_items_due ON schedule_items(due_date, due_time);
 CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id);
@@ -141,6 +148,7 @@ PG_SCHEMA_STATEMENTS = (
         body TEXT NOT NULL,
         created_at TEXT NOT NULL
     )""",
+    "ALTER TABLE item_comments ADD COLUMN IF NOT EXISTS sticker TEXT",
     """CREATE TABLE IF NOT EXISTS devotional_settings (
         id INTEGER PRIMARY KEY CHECK(id = 1),
         book_name TEXT NOT NULL DEFAULT '잠언',
@@ -168,6 +176,13 @@ PG_SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS sync_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         rev INTEGER NOT NULL DEFAULT 0
+    )""",
+    # 날짜 스티커(달력 날짜마다 하나). push_subscriptions보다 앞에 둔다.
+    """CREATE TABLE IF NOT EXISTS day_stickers (
+        target_date TEXT PRIMARY KEY,
+        sticker TEXT NOT NULL,
+        member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
+        updated_at TEXT NOT NULL
     )""",
     # 휴대폰 알림(Web Push). push_subscriptions를 맨 마지막 테이블로 둔다:
     # 지연 초기화 프로브가 이 테이블의 존재로 '최신 스키마'를 판단하므로, 구버전 DB도 한 번 마이그레이션된다.
@@ -287,6 +302,19 @@ def _member_id(conn, value, label, required=False):
     if not conn.execute("SELECT 1 FROM members WHERE id = ?", (value,)).fetchone():
         raise ValidationError("%s을(를) 찾을 수 없습니다." % label)
     return value
+
+
+def _sticker(value, required=False):
+    """등록된 스티커 키만 받는다(문자열 검사 → 허용 목록). 빈 문자열·목록·미등록 키는 400."""
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or value not in stickers.KEY_SET:
+        raise ValidationError("스티커 값이 올바르지 않습니다.")
+    return value
+
+
+class _NoChange(Exception):
+    """쓰기 트랜잭션을 rev 증가 없이 되돌리는 내부 신호."""
 
 
 def _alarm_at(value):
@@ -720,6 +748,9 @@ class Database:
                 columns = conn.execute("PRAGMA table_info(schedule_items)")
                 if not any(column["name"] == "start_date" for column in columns):
                     conn.execute("ALTER TABLE schedule_items ADD COLUMN start_date TEXT")
+                columns = conn.execute("PRAGMA table_info(item_comments)")
+                if not any(column["name"] == "sticker" for column in columns):
+                    conn.execute("ALTER TABLE item_comments ADD COLUMN sticker TEXT")
                 self._init_data(conn, seed)
 
     # ----- 연결 -----
@@ -740,7 +771,8 @@ class Database:
         return raw
 
     def _ensure_pg_ready(self, raw):
-        """프로세스당 1회: push_subscriptions 테이블 또는 일정 시작일 컬럼이 없으면 스키마·초기 데이터를 만든다.
+        """프로세스당 1회: push_subscriptions·day_stickers 테이블, 일정 시작일·댓글 스티커 컬럼 중 하나라도 없으면
+        스키마·초기 데이터를 만든다.
 
         모든 문장이 IF NOT EXISTS / ON CONFLICT DO NOTHING이라 구버전 DB에 다시 돌려도 데이터와 rev는 그대로다.
         """
@@ -753,10 +785,13 @@ class Database:
             _set_autocommit(raw, True)
             row = conn.execute(
                 "SELECT to_regclass('public.push_subscriptions') AS reg, "
+                "to_regclass('public.day_stickers') AS day_stickers, "
                 "(SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
-                "AND table_name = 'schedule_items' AND column_name = 'start_date') AS start_date"
+                "AND table_name = 'schedule_items' AND column_name = 'start_date') AS start_date, "
+                "(SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' "
+                "AND table_name = 'item_comments' AND column_name = 'sticker') AS sticker"
             ).fetchone()
-            if row["reg"] is None or row["start_date"] is None:
+            if any(row.get(key) is None for key in ("reg", "day_stickers", "start_date", "sticker")):
                 _set_autocommit(raw, False)
                 try:
                     conn.execute("SELECT pg_advisory_xact_lock(7070707)")
@@ -1087,19 +1122,68 @@ class Database:
         return self._read(run)
 
     def create_comment(self, item_id, data):
-        body = _text(data.get("body"), "댓글", 500)
+        """본문(최대 500자)과 스티커는 각각 선택이지만 둘 다 비면 안 된다.
+        스티커만 보내면 본문에 대체 문구('(스티커) 고양이·눈치')를 채워 구버전 화면·푸시에서도 읽히게 한다."""
+        sticker = _sticker(data.get("sticker"))
+        raw = data.get("body")
+        body = _text("" if raw is None else raw, "댓글", 500, required=False)
+        if not body:
+            if sticker is None:
+                raise ValidationError("댓글을(를) 입력해 주세요.")
+            body = stickers.fallback_text(sticker)
 
         def run(conn):
             if not conn.execute("SELECT 1 FROM schedule_items WHERE id = ?", (item_id,)).fetchone():
                 raise NotFoundError("일정을 찾을 수 없습니다.")
             member_id = _member_id(conn, data.get("member_id"), "작성자", required=True)
             new_id = conn.insert_returning_id(
-                "INSERT INTO item_comments (item_id, member_id, body, created_at) VALUES (?, ?, ?, ?)",
-                (item_id, member_id, body, _stamp()),
+                "INSERT INTO item_comments (item_id, member_id, body, sticker, created_at) VALUES (?, ?, ?, ?, ?)",
+                (item_id, member_id, body, sticker, _stamp()),
             )
             return dict(conn.execute(
                 self._COMMENT_SELECT + " WHERE c.id = ?", (new_id,)).fetchone())
         return self._transact(run)
+
+    # 날짜 스티커 (달력 날짜마다 하나, 팀 공용)
+
+    _DAY_STICKER_SELECT = "SELECT target_date, sticker, member_id, updated_at FROM day_stickers"
+
+    def list_day_stickers(self):
+        return self._read(lambda conn: [dict(r) for r in conn.execute(
+            self._DAY_STICKER_SELECT + " ORDER BY target_date")])
+
+    def set_day_sticker(self, target_date, data):
+        target = _date(target_date, "날짜")
+        if not isinstance(data, dict):
+            raise ValidationError("스티커 정보가 올바르지 않습니다.")
+        sticker = _sticker(data.get("sticker"), required=True)
+
+        def run(conn):
+            member_id = _member_id(conn, data.get("member_id"), "팀원")
+            conn.execute(
+                "INSERT INTO day_stickers (target_date, sticker, member_id, updated_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (target_date) DO UPDATE SET sticker = excluded.sticker,"
+                " member_id = excluded.member_id, updated_at = excluded.updated_at",
+                (target, sticker, member_id, _stamp()))
+            return dict(conn.execute(self._DAY_STICKER_SELECT + " WHERE target_date = ?", (target,)).fetchone())
+        return self._transact(run)
+
+    def delete_day_sticker(self, target_date):
+        """(날짜, 삭제 여부). 없던 스티커는 rev를 올리지 않는다(동시에 지워진 경우도 롤백)."""
+        target = _date(target_date, "날짜")
+        exists = self._read(lambda conn: conn.execute(
+            "SELECT 1 FROM day_stickers WHERE target_date = ?", (target,)).fetchone())
+        if not exists:
+            return target, False
+
+        def run(conn):
+            if not conn.execute("DELETE FROM day_stickers WHERE target_date = ?", (target,)).rowcount:
+                raise _NoChange()
+        try:
+            self._transact(run)
+        except _NoChange:
+            return target, False
+        return target, True
 
     # 일정 알람
 

@@ -1,5 +1,6 @@
 """JenfloxPlan 통합 테스트: python3 -m unittest discover -s tests -v"""
 import http.client
+import importlib.util
 import json
 import os
 import plistlib
@@ -21,7 +22,7 @@ os.environ.pop("SELAHPLAN_NOW", None)
 os.environ.pop("TEAM_ACCESS_CODE", None)
 
 import server  # noqa: E402
-from app import proverbs  # noqa: E402
+from app import proverbs, stickers  # noqa: E402
 from app.db import CATEGORIES, Database  # noqa: E402
 from app.sse import Broker  # noqa: E402
 
@@ -235,11 +236,33 @@ class ItemApiTest(ServerCase):
         self.api("POST", path, {"member_id": 2, "body": " "}, 400)
         self.api("POST", path, {"body": "누구"}, 400)
         self.api("POST", "/api/items/9999/comments", {"member_id": 1, "body": "x"}, 404)
+        self.assertIsNone(comment["sticker"])  # 텍스트만
         self.api("DELETE", "/api/items/%d" % item["id"])
         with sqlite3.connect(str(self.db_path)) as conn:
             left = conn.execute("SELECT COUNT(*) FROM item_comments WHERE item_id = ?", (item["id"],)).fetchone()[0]
         conn.close()
         self.assertEqual(left, 0)
+
+    def test_comment_stickers(self):
+        item = self.new_item()
+        path = "/api/items/%d/comments" % item["id"]
+        only = self.api("POST", path, {"member_id": 2, "sticker": "fox-04"}, 201)["comment"]
+        self.assertEqual((only["sticker"], only["body"]), ("fox-04", "(스티커) 여우·메롱"))  # 대체 문구로 채운다
+        blank = self.api("POST", path, {"member_id": 2, "body": "  ", "sticker": "cat-13"}, 201)["comment"]
+        self.assertEqual(blank["body"], "(스티커) 고양이·무표정")
+        both = self.api("POST", path, {"member_id": 3, "body": "좋아요", "sticker": "rabbit-03"}, 201)["comment"]
+        self.assertEqual((both["sticker"], both["body"], both["member_name"]), ("rabbit-03", "좋아요", "개발"))
+        listed = self.api("GET", path)["comments"]
+        self.assertEqual([c["sticker"] for c in listed], ["fox-04", "cat-13", "rabbit-03"])
+        rev = self.db.get_rev()
+        for bad in ({"member_id": 2}, {"member_id": 2, "body": ""}, {"member_id": 2, "sticker": "dog-01"},
+                    {"member_id": 2, "sticker": "cat-14"}, {"member_id": 2, "sticker": ""},
+                    {"member_id": 2, "sticker": ["cat-01"]}, {"member_id": 2, "body": "x", "sticker": "CAT-01"},
+                    {"sticker": "cat-01"}, {"member_id": 2, "body": "가" * 501, "sticker": "cat-01"}):
+            with self.subTest(body=bad):
+                self.api("POST", path, bad, 400)
+        self.assertEqual(self.db.get_rev(), rev)  # 거절된 요청은 rev를 올리지 않는다
+        self.assertEqual(self.api("GET", "/api/items/%d" % item["id"])["item"]["comment_count"], 3)
 
     def test_members(self):
         member = self.api("POST", "/api/members", {"name": " 새벽 ", "avatar_color": "#2F6260"}, 201)["member"]
@@ -263,6 +286,152 @@ class ItemApiTest(ServerCase):
             t.join()
         self.assertEqual(errors, [])
         self.assertEqual(len(self.api("GET", "/api/items")["items"]), 25)
+
+
+class StickerManifestTest(unittest.TestCase):
+    def load_builder(self):
+        spec = importlib.util.spec_from_file_location("build_stickers", ROOT / "scripts" / "build_stickers.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_catalog(self):
+        self.assertEqual(len(stickers.KEYS), 65)
+        self.assertEqual(len(stickers.KEY_SET), 65)
+        self.assertEqual([c for c, _ in stickers.CHARACTERS], ["cat", "owl", "fox", "rabbit", "hamster"])
+        for char, _ in stickers.CHARACTERS:
+            self.assertEqual(len(stickers.EXPRESSIONS[char]), 13)
+            self.assertEqual(stickers.EXPRESSIONS[char][stickers.NEUTRAL - 1], "무표정")
+        self.assertEqual(stickers.KEYS[:2], ("cat-01", "cat-02"))
+        self.assertEqual(stickers.label("cat-01"), "고양이·눈치")
+        self.assertEqual(stickers.label("hamster-12"), "햄스터·눈치보기")
+        self.assertEqual(stickers.fallback_text("owl-13"), "(스티커) 부엉이·무표정")
+        self.assertEqual(sorted(stickers.source_number(k) for k in stickers.KEYS), list(range(1, 66)))
+        self.assertEqual(stickers.source_number("rabbit-01"), 1)
+        self.assertEqual(stickers.source_number("cat-01"), 5)
+        for bad in ("cat-14", "cat-00", "dog-01", "cat-1", "", "CAT-01"):
+            with self.subTest(key=bad), self.assertRaises(KeyError):
+                stickers.label(bad)
+
+    def test_assets_and_frontend_list_match_source(self):
+        builder = self.load_builder()
+        self.assertEqual(builder.check(), [])
+        folder = ROOT / "static" / "stickers" / stickers.VERSION
+        self.assertEqual(sorted(p.stem for p in folder.glob("*.png")), sorted(stickers.KEYS))
+        js = (ROOT / "static" / "stickers.js").read_text(encoding="utf-8")
+        self.assertEqual(js, builder.render_js())
+        self.assertIn('export const STICKER_VERSION = "%s";' % stickers.VERSION, js)
+        self.assertIn('"fox-04": "여우·메롱"', js)
+
+
+class DayStickerApiTest(ServerCase):
+    URL = "/api/day-stickers/2026-12-13"
+
+    def put(self, path, body):
+        return self.raw("PUT", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+
+    def test_put_replace_delete_and_rev(self):
+        rev = self.db.get_rev()
+        status, raw, headers = self.put(self.URL, {"sticker": "cat-01", "member_id": 2})
+        self.assertEqual(status, 200, raw)
+        data = json.loads(raw)
+        record = data["day_sticker"]
+        self.assertEqual((record["target_date"], record["sticker"], record["member_id"]), ("2026-12-13", "cat-01", 2))
+        self.assertTrue(record["updated_at"])
+        self.assertEqual((data["rev"], headers["X-Sync-Rev"]), (rev + 1, str(rev + 1)))
+        # 같은 날짜는 교체(날짜마다 하나), 팀원은 선택
+        data = self.api("PUT", self.URL, {"sticker": "owl-13"})
+        self.assertEqual((data["day_sticker"]["sticker"], data["day_sticker"]["member_id"], data["rev"]),
+                         ("owl-13", None, rev + 2))
+        self.api("PUT", "/api/day-stickers/2026-12-01", {"sticker": "hamster-05", "member_id": 1})
+        listing = self.api("GET", "/api/day-stickers")["day_stickers"]
+        self.assertEqual([(s["target_date"], s["sticker"]) for s in listing],
+                         [("2026-12-01", "hamster-05"), ("2026-12-13", "owl-13")])
+        # 삭제는 rev를 1 올리고, 없는 스티커 삭제는 rev를 올리지 않는다.
+        status, raw, headers = self.raw("DELETE", self.URL)
+        self.assertEqual((status, json.loads(raw)), (200, {"deleted": True, "date": "2026-12-13", "rev": rev + 4}))
+        self.assertEqual(headers["X-Sync-Rev"], str(rev + 4))
+        status, raw, headers = self.raw("DELETE", self.URL)
+        self.assertEqual((status, json.loads(raw)), (200, {"deleted": False, "date": "2026-12-13", "rev": rev + 4}))
+        self.assertIsNone(headers["X-Sync-Rev"])
+        self.assertEqual(self.db.get_rev(), rev + 4)
+        self.assertEqual(len(self.api("GET", "/api/day-stickers")["day_stickers"]), 1)
+
+    def test_validation_and_methods(self):
+        rev = self.db.get_rev()
+        for body in ({}, {"sticker": ""}, {"sticker": None}, {"sticker": "cat-14"}, {"sticker": "dog-01"},
+                     {"sticker": "CAT-01"}, {"sticker": ["cat-01"]}, {"sticker": 1},
+                     {"sticker": "cat-01", "member_id": 999}, {"sticker": "cat-01", "member_id": "1"}):
+            with self.subTest(body=body):
+                self.assertEqual(self.put(self.URL, body)[0], 400)
+        for path in ("/api/day-stickers/2026-13-01", "/api/day-stickers/2026-02-30", "/api/day-stickers/today",
+                     "/api/day-stickers/2026-12-13%2F..", "/api/day-stickers/1999-12-13"):
+            with self.subTest(path=path):
+                self.assertEqual(self.put(path, {"sticker": "cat-01"})[0], 400)
+                self.assertEqual(self.raw("DELETE", path)[0], 400)
+        self.assertEqual(self.raw("PUT", self.URL, b"[1]", {"Content-Type": "application/json"})[0], 400)
+        self.assertEqual(self.raw("PUT", self.URL, b"{oops", {"Content-Type": "application/json"})[0], 400)
+        for method, path in (("POST", self.URL), ("PATCH", self.URL), ("GET", self.URL),
+                             ("DELETE", "/api/day-stickers"), ("PUT", "/api/day-stickers")):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.raw(method, path)[0], 405)
+        self.assertEqual(self.raw("PUT", "/api/items/1", b"{}", {"Content-Type": "application/json"})[0], 405)
+        self.assertEqual(self.db.get_rev(), rev)
+        self.assertEqual(self.api("GET", "/api/day-stickers")["day_stickers"], [])
+        body = json.dumps({"sticker": "cat-01"}).encode()
+        self.assertEqual(self.raw("PUT", self.URL, body, {"Origin": "http://evil.example"})[0], 403)
+
+    def test_bootstrap_and_conditional(self):
+        boot = self.api("GET", "/api/bootstrap")
+        self.assertEqual(boot["day_stickers"], [])
+        rev, day = boot["rev"], boot["devotional"]["date"]
+        self.api("PUT", self.URL, {"sticker": "rabbit-07", "member_id": 3})
+        changed = self.api("GET", "/api/bootstrap?rev=%d&day=%s" % (rev, day))
+        self.assertTrue(changed["changed"])
+        self.assertEqual([(s["target_date"], s["sticker"], s["member_id"]) for s in changed["day_stickers"]],
+                         [("2026-12-13", "rabbit-07", 3)])
+        same = self.api("GET", "/api/bootstrap?rev=%d&day=%s" % (changed["rev"], day))
+        self.assertIs(same["changed"], False)
+
+    def test_member_delete_keeps_sticker(self):
+        self.api("PUT", self.URL, {"sticker": "fox-10", "member_id": 4})
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("DELETE FROM members WHERE id = 4")
+        conn.close()
+        listing = self.api("GET", "/api/day-stickers")["day_stickers"]
+        self.assertEqual([(s["sticker"], s["member_id"]) for s in listing], [("fox-10", None)])
+
+
+class SqliteStickerMigrationTest(unittest.TestCase):
+    def test_old_database_gets_day_stickers_and_comment_sticker(self):
+        if sqlite3.sqlite_version_info < (3, 35):
+            self.skipTest("DROP COLUMN needs SQLite 3.35+")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.db"
+            Database(path)
+            with sqlite3.connect(str(path)) as conn:  # 스티커 이전 스키마로 되돌린다
+                conn.execute("DROP TABLE day_stickers")
+                conn.execute("ALTER TABLE item_comments DROP COLUMN sticker")
+                conn.execute("INSERT INTO item_comments (item_id, member_id, body, created_at)"
+                             " VALUES (1, 1, '예전 댓글', '2026-12-01T09:00:00')")
+                rev = conn.execute("SELECT rev FROM sync_state WHERE id = 1").fetchone()[0]
+            conn.close()
+            db = Database(path)
+            with sqlite3.connect(str(path)) as conn:
+                columns = [row[1] for row in conn.execute("PRAGMA table_info(item_comments)")]
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            conn.close()
+            self.assertIn("sticker", columns)
+            self.assertIn("day_stickers", tables)
+            self.assertEqual(db.get_rev(), rev)  # 마이그레이션은 rev를 올리지 않는다
+            old = [c for c in db.list_comments(1) if c["body"] == "예전 댓글"]
+            self.assertEqual(len(old), 1)
+            self.assertIsNone(old[0]["sticker"])
+            self.assertEqual(db.set_day_sticker("2026-12-13", {"sticker": "cat-02"})["sticker"], "cat-02")
+            self.assertEqual(db.create_comment(1, {"member_id": 1, "sticker": "owl-01"})["body"], "(스티커) 부엉이·방긋")
+            Database(path)  # 다시 열어도(이미 최신) 그대로
+            self.assertEqual([s["sticker"] for s in db.list_day_stickers()], ["cat-02"])
 
 
 class AlarmApiTest(ServerCase):
@@ -352,6 +521,29 @@ class HttpTest(ServerCase):
                 self.assertEqual(status, 404)
                 self.assertNotIn(b"SelahPlanServer", body)
 
+    def test_sticker_assets_are_immutable_and_strict(self):
+        status, body, headers = self.raw("GET", "/stickers/v1/cat-01.png")
+        self.assertEqual((status, headers["Content-Type"]), (200, "image/png"))
+        self.assertEqual(body[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
+        self.assertTrue(headers["Content-Security-Policy"])
+        self.assertEqual(self.raw("HEAD", "/stickers/v1/hamster-13.png")[0], 200)
+        status, _, headers = self.raw("GET", "/stickers.js")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-cache"))
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        self.assertEqual(self.raw("GET", "/icon-192.png")[2]["Cache-Control"], "public, max-age=86400")
+        for path in ("/stickers/v1/cat-14.png", "/stickers/v1/dog-01.png", "/stickers/v2/cat-01.png",
+                     "/stickers/v1/CAT-01.png", "/stickers/v1/cat-01.PNG", "/stickers/v1/cat-1.png",
+                     "/stickers/v1/", "/stickers/v1", "/stickers/", "/stickers/v1/cat-01.png/",
+                     "/stickers/v1/../../server.py", "/stickers/v1/%2e%2e/%2e%2e/server.py",
+                     "/stickers/v1/..%2f..%2fserver.py", "/stickers/v1/cat-01.png%00.js",
+                     "/stickers/v1/cat-01%2epng", "/stickers/v1/%63at-01.png", "/stickers/v1/./cat-01.png",
+                     "/stickers/v1//cat-01.png", "/stickers/v1/cat-01.png.js"):
+            with self.subTest(path=path):
+                status, body, headers = self.raw("GET", path)
+                self.assertEqual(status, 404)
+                self.assertNotIn("immutable", headers["Cache-Control"] or "")
+
     def test_symlink_outside_static_is_blocked(self):
         root = Path(self.tmp.name).resolve() / "static"
         root.mkdir()
@@ -419,6 +611,23 @@ class SseTest(ServerCase):
         self.assertEqual(self.expect("devotional_checked_in")["checkin"]["member_name"], "리더")
         self.api("POST", "/api/members", {"name": "새벽"}, 201)
         self.assertEqual(self.expect("member_created")["member"]["name"], "새벽")
+
+    def test_day_sticker_events(self):
+        put = self.api("PUT", "/api/day-stickers/2026-12-13", {"sticker": "cat-07", "member_id": 1})
+        event = self.expect("day_sticker_updated")
+        self.assertEqual(event, {"day_sticker": put["day_sticker"], "rev": put["rev"]})
+        self.api("DELETE", "/api/day-stickers/2026-12-13")
+        self.assertEqual(self.expect("day_sticker_deleted"), {"date": "2026-12-13", "rev": put["rev"] + 1})
+        # 없는 스티커 삭제·잘못된 요청은 방송하지 않는다: 다음 이벤트는 바로 다음 변경이다.
+        self.api("DELETE", "/api/day-stickers/2026-12-13")
+        self.api("PUT", "/api/day-stickers/2026-12-13", {"sticker": "nope"}, 400)
+        self.api("PUT", "/api/day-stickers/2026-12-14", {"sticker": "fox-01"})
+        self.assertEqual(self.expect("day_sticker_updated")["day_sticker"]["target_date"], "2026-12-14")
+        item = self.new_item()
+        self.expect("item_created")
+        self.api("POST", "/api/items/%d/comments" % item["id"], {"member_id": 1, "sticker": "owl-09"}, 201)
+        comment = self.expect("comment_created")["comment"]
+        self.assertEqual((comment["sticker"], comment["body"]), ("owl-09", "(스티커) 부엉이·궁금"))
 
     def test_heartbeat(self):
         self.assertEqual(self.next_event()[0], "heartbeat")
@@ -557,6 +766,35 @@ class VercelAndPostgresTest(unittest.TestCase):
                 self.assertEqual(res.status, 200)
                 self.assertIn(b"JenfloxPlan", res.read())
 
+                sticker = json.dumps({"sticker": "cat-03"}).encode()
+                conn.request("PUT", "/api/day-stickers/2026-12-13", body=sticker, headers={
+                    "Host": "selahplan.vercel.app",
+                    "Origin": "https://selahplan.vercel.app",
+                    "Content-Type": "application/json",
+                })
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(json.loads(res.read().decode())["day_sticker"]["sticker"], "cat-03")
+                conn.request("PUT", "/api/day-stickers/2026-12-13", body=sticker, headers={
+                    "Host": "selahplan.vercel.app",
+                    "Origin": "https://evil.example",
+                    "Content-Type": "application/json",
+                })
+                res = conn.getresponse()
+                self.assertEqual(res.status, 403)
+                res.read()
+                conn.request("DELETE", "/api/index.py?__vercel_path=/api/day-stickers/2026-12-13", headers={
+                    "Host": "selahplan.vercel.app",
+                    "Origin": "https://selahplan.vercel.app",
+                })
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertIs(json.loads(res.read().decode())["deleted"], True)
+                conn.request("GET", "/stickers/v1/fox-01.png", headers={"Host": "selahplan.vercel.app"})
+                res = conn.getresponse()
+                self.assertEqual((res.status, res.headers["Cache-Control"]), (200, "public, max-age=31536000, immutable"))
+                res.read()
+
                 body = json.dumps({"name": "클라우드"}).encode()
                 conn.request("POST", "/api/members", body=body, headers={
                     "Host": "selahplan.vercel.app",
@@ -692,7 +930,9 @@ class _FakeCursor:
         self.rows = []
         if "to_regclass" in sql:
             self.rows = [{"reg": "sync_state" if server.ready else None,
-                          "start_date": "start_date" if server.ready else None}]
+                          "day_stickers": "day_stickers" if server.ready else None,
+                          "start_date": "start_date" if server.ready else None,
+                          "sticker": "sticker" if server.ready else None}]
         elif sql.startswith("CREATE TABLE IF NOT EXISTS sync_state"):
             conn.pending_ready = True
         elif sql.startswith("UPDATE sync_state"):
@@ -783,7 +1023,7 @@ class PgPoolTest(unittest.TestCase):
         self.assertEqual(db.list_members(), [{"id": 1, "name": "리더"}])
         self.assertEqual(len(self.server.connections), 1)  # 연결 재사용
         joined = "\n".join(self.server.statements)
-        self.assertEqual(joined.count("to_regclass"), 1)
+        self.assertEqual(sum("to_regclass" in s for s in self.server.statements), 1)  # 프로브 1회
         self.assertNotIn("pg_advisory", joined)
         self.assertNotIn("CREATE", joined)
         kwargs = self.driver.connect_kwargs[0]
@@ -796,7 +1036,7 @@ class PgPoolTest(unittest.TestCase):
         db.get_rev()
         db.get_rev()
         joined = "\n".join(self.server.statements)
-        self.assertEqual(joined.count("to_regclass"), 1)
+        self.assertEqual(sum("to_regclass" in s for s in self.server.statements), 1)  # 프로브 1회
         self.assertEqual(joined.count("pg_advisory_xact_lock"), 1)
         self.assertIn("CREATE TABLE IF NOT EXISTS sync_state", joined)
         self.assertIn("idx_items_alarm", joined)
@@ -1064,8 +1304,23 @@ class AccessGateTest(ServerCase):
 
     def test_public_paths_stay_open(self):
         self.enable()
-        for path in ("/", "/app.js", "/robots.txt", "/healthz"):
+        for path in ("/", "/app.js", "/robots.txt", "/healthz", "/stickers.js", "/stickers/v1/cat-01.png"):
             self.assertEqual(self.raw("GET", path)[0], 200, path)
+
+    def test_day_stickers_require_access(self):
+        self.enable()
+        body = json.dumps({"sticker": "cat-01"}).encode()
+        for method, path, data in (("GET", "/api/day-stickers", None),
+                                   ("PUT", "/api/day-stickers/2026-12-13", body),
+                                   ("DELETE", "/api/day-stickers/2026-12-13", None)):
+            with self.subTest(method=method):
+                self.assertEqual(self.raw(method, path, data, {"Content-Type": "application/json"})[0], 401)
+        self.assertEqual(self.db.list_day_stickers(), [])
+        pair = self.cookie_from(self.login()[2])
+        status, _, _ = self.raw("PUT", "/api/day-stickers/2026-12-13", body,
+                                {"Content-Type": "application/json", "Cookie": pair})
+        self.assertEqual(status, 200)
+        self.assertEqual([s["sticker"] for s in self.db.list_day_stickers()], ["cat-01"])
 
     def test_wrong_code_bad_type_and_cross_origin_are_rejected(self):
         self.enable()

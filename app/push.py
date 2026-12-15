@@ -13,7 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
-from app import proverbs
+from app import proverbs, stickers
 
 log = logging.getLogger("jenfloxplan.push")
 
@@ -179,10 +179,19 @@ def item_created_message(item):
     }
 
 
+def comment_body(comment):
+    """텍스트만: 그대로 / 스티커만: 저장된 대체 문구 / 텍스트+스티커: '<텍스트> (스티커)'."""
+    body = comment.get("body") or ""
+    sticker = comment.get("sticker")
+    if sticker in stickers.KEY_SET and body != stickers.fallback_text(sticker):
+        return "%s (스티커)" % body
+    return body
+
+
 def comment_message(item, comment):
     return {
         "title": "%s님의 댓글 · %s" % (comment.get("member_name") or "팀원", item["title"]),
-        "body": comment.get("body") or "",
+        "body": comment_body(comment),
         "tag": "comment-%d" % item["id"],
         "data": {"item": item["id"]},
     }

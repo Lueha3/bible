@@ -1,9 +1,12 @@
 'use strict';
 // 화면 파일은 캐시에서 즉시 응답하고, 페이지를 열 때마다 백그라운드에서 전체를 새로 받아
 // 모두 성공했을 때만 한꺼번에 교체한다. API는 절대 캐시하지 않는다.
-const CACHE = 'jenfloxplan-v11';
+const CACHE = 'jenfloxplan-v12';
 const KEEP_PREFIX = 'jenfloxplan-snapshot-'; // app.js의 bootstrap 스냅샷 캐시
-const SHELL = ['/', '/styles.css', '/app.js', '/alarm.js', '/push.js', '/manifest.json', '/icon.svg'];
+// 스티커 PNG(65종)는 화면 셸과 따로, 처음 쓸 때 한 장씩 담는다(버전 폴더째 바뀌므로 셸 교체와 무관하게 유지).
+const STICKER_CACHE = 'jenfloxplan-stickers-v1';
+const STICKER_PATH = /^\/stickers\/v1\/[a-z]+-\d{2}\.png$/;
+const SHELL = ['/', '/styles.css', '/app.js', '/alarm.js', '/push.js', '/stickers.js', '/manifest.json', '/icon.svg'];
 const REFRESH_GAP = 30000;
 const CACHE_TIMEOUT = 2500; // iOS 캐시 스토리지가 멈추면 이 시간 뒤 네트워크로 넘어간다.
 
@@ -27,6 +30,29 @@ function matchWithTimeout(cache, key) {
   ]);
 }
 
+/** 스티커: 캐시 우선. 정상 PNG(200·image/png)만 경로 키로 담고, 실패하면 오류 응답(앱이 대체 문구로 바꾼다). */
+async function stickerResponse(event, key) {
+  let cache = null;
+  try {
+    cache = await Promise.race([
+      caches.open(STICKER_CACHE),
+      new Promise(resolve => setTimeout(() => resolve(null), CACHE_TIMEOUT)),
+    ]);
+    const cached = cache && await matchWithTimeout(cache, key);
+    if (cached) return cached;
+  } catch { /* 캐시 실패: 네트워크로 */ }
+  try {
+    const response = await fetch(event.request);
+    const type = response.headers.get('Content-Type') || '';
+    if (cache && response.status === 200 && type.includes('image/png')) {
+      event.waitUntil(cache.put(key, response.clone()).catch(() => {}));
+    }
+    return response;
+  } catch {
+    return Response.error();
+  }
+}
+
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting()));
 });
@@ -35,7 +61,7 @@ self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys()
       .then(keys => Promise.all(keys
-        .filter(key => key !== CACHE && !key.startsWith(KEEP_PREFIX))
+        .filter(key => key !== CACHE && key !== STICKER_CACHE && !key.startsWith(KEEP_PREFIX))
         .map(key => caches.delete(key))))
       .then(() => self.clients.claim())
   );
@@ -65,6 +91,10 @@ self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/')) return;
   const key = url.pathname;
+  if (STICKER_PATH.test(key)) {
+    event.respondWith(stickerResponse(event, key));
+    return;
+  }
   if (!SHELL.includes(key)) return;
   if (event.request.mode === 'navigate') event.waitUntil(refreshShell());
   const navigate = event.request.mode === 'navigate';

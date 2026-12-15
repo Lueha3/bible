@@ -5,6 +5,7 @@ import {
 import {
   disablePush, enablePush, getPushConfig, isPushActive, loadPushConfig, pushPermission, pushSupport, syncPush, testPush,
 } from './push.js';
+import { STICKER_CHARACTERS, STICKER_LABELS, STICKER_NEUTRAL, STICKER_VERSION } from './stickers.js';
 
 // ---------- 도우미 ----------
 
@@ -40,6 +41,7 @@ const iconPaths = {
   up: '<path d="m5 15 7-7 7 7"/>', down: '<path d="m5 9 7 7 7-7"/>',
   sliders: '<path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>',
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-6 13-6 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.5c2 .8 3 2.6 3 5.5"/>',
+  smile: '<circle cx="12" cy="12" r="9"/><path d="M8 14.2a4.8 4.8 0 0 0 8 0M9 9.6h.01M15 9.6h.01"/>',
 };
 const icon = name => `<svg class="ico" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
 
@@ -69,6 +71,7 @@ const state = {
   dataDay: null, // 그 데이터의 KST 날짜
   laneLimit: {}, listLimit: 0, // 보드 레인·목록에 그릴 개수(더보기)
   calWeek: false, // 모바일 달력을 1주 스트립으로 접은 상태
+  dayStickers: new Map(), // 날짜 → 서버 확정 날짜 스티커 { target_date, sticker, member_id, updated_at }
 };
 // 600px 이하에서만 모바일 전용 마크업을 그린다(그 이상은 기존 데스크톱 화면 그대로).
 const mobileQuery = window.matchMedia('(max-width: 600px)');
@@ -82,7 +85,14 @@ const confirmedItems = new Map();
 const pendingPatches = new Map(); // item id → [{ seq, patch }]
 const pendingDeletes = new Set();
 const patchQueues = new Map(); // item id → 직렬 전송 체인
-const sendingComments = new Map(); // item id → [{ key, body, failed }]
+const sendingComments = new Map(); // item id → [{ key, body, sticker, author, failed }]
+// 날짜 스티커: 확정본(state.dayStickers) 위에 응답을 기다리는 로컬 값(null = 빼기)을 겹친다. 날짜별로 한 번에 하나만 보낸다.
+const pendingDayStickers = new Map(); // 날짜 → 화면에 보일 값
+const inFlightDayStickers = new Set(); // 요청이 진행 중인 날짜
+const queuedDayStickers = new Map(); // 날짜 → 진행 중 요청 뒤에 보낼 최신 값
+const dayStickerRevs = new Map(); // 날짜 → 마지막으로 반영한 서버 rev(늦게 온 응답·이벤트가 덮지 않게)
+let dayStickerFloor = null; // 마지막 bootstrap rev: 그보다 오래된 변경은 버린다
+let dayStickerGeneration = 0; // 상태를 비울 때마다 증가 → 그 전에 출발한 요청의 응답은 버린다
 let patchSeq = 0;
 let mutationEpoch = 0; // 쓰기 요청이 시작·끝날 때마다 증가 → 그 사이에 출발한 bootstrap 응답은 버린다
 let drawerOrigin;
@@ -294,6 +304,7 @@ function applyBootstrap(data, { fromSnapshot = false } = {}) {
     rev: Number.isInteger(data.rev) ? data.rev : null,
     dataDay: data.devotional?.date ?? null,
   });
+  applyBootstrapStickers(data.day_stickers ?? [], data.rev);
   if (!me()) state.memberId = data.members[0]?.id ?? null;
   if (state.itemId && !findItem(state.itemId) && !pendingDeletes.has(state.itemId)) removeItem(state.itemId);
   state.ready = true;
@@ -454,6 +465,309 @@ const dayLabel = key => { const d = utc(key); return `${d.getUTCMonth() + 1}월 
 const dataMarker = element => [...element.attributes].filter(a => a.name.startsWith('data-'))
   .map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join('');
 
+// ---------- 표정 스티커 (달력 날짜 · 댓글 공용) ----------
+
+const RECENT_TAB = 'recent';
+const RECENT_LIMIT = 13;
+const stickerUrl = key => `/stickers/${STICKER_VERSION}/${key}.png`;
+const isSticker = key => typeof key === 'string' && Object.hasOwn(STICKER_LABELS, key);
+const stickerLabel = key => STICKER_LABELS[key] ?? '';
+const stickerFallback = key => `(스티커) ${stickerLabel(key)}`;
+const stickerChar = key => key.split('-')[0];
+const stickerExpression = key => stickerLabel(key).split('·').slice(1).join('·');
+// 불러오지 못한 PNG는 기억해 두고 다시 그릴 때 요청하지 않는다(대체 문구·스마일 아이콘으로 보인다).
+const failedStickerUrls = new Set();
+const loadedStickerUrls = new Set();
+const stickerFailed = key => failedStickerUrls.has(stickerUrl(key));
+
+/** 스티커 이미지(실패했던 PNG면 빈 문자열). 실패 처리는 아래 캡처 단계 error 리스너가 한다(CSP: 인라인 onerror 금지). */
+function stickerImg(key, cls, size, alt = '') {
+  if (!isSticker(key) || stickerFailed(key)) return '';
+  return `<img class="stk-img ${cls}" src="${stickerUrl(key)}" alt="${esc(alt)}" width="${size}" height="${size}" decoding="async" draggable="false">`;
+}
+
+/** .stk-host 요소에 붙일 상태 클래스(실패·로드 완료). */
+function stickerHostState(key) {
+  if (!isSticker(key)) return '';
+  if (stickerFailed(key)) return ' sticker-failed';
+  return loadedStickerUrls.has(stickerUrl(key)) ? ' stk-loaded' : '';
+}
+
+document.addEventListener('error', event => {
+  const img = event.target;
+  if (!(img instanceof HTMLImageElement) || !img.classList.contains('stk-img')) return;
+  failedStickerUrls.add(img.getAttribute('src'));
+  img.classList.add('sticker-failed');
+  img.hidden = true;
+  const host = img.closest('.stk-host');
+  if (host) { host.classList.add('sticker-failed'); host.classList.remove('stk-loaded'); }
+}, true);
+document.addEventListener('load', event => {
+  const img = event.target;
+  if (!(img instanceof HTMLImageElement) || !img.classList.contains('stk-img')) return;
+  loadedStickerUrls.add(img.getAttribute('src'));
+  img.closest('.stk-host')?.classList.add('stk-loaded');
+}, true);
+// 다시 연결되면 실패했던 PNG를 한 번 더 시도한다.
+window.addEventListener('online', () => {
+  if (!failedStickerUrls.size) return;
+  failedStickerUrls.clear();
+  if (state.ready) renderSafely();
+});
+
+// 최근 사용: 팀원별 localStorage(실패하면 메모리), 등록에 성공한 표정만 최신순 최대 13개.
+const recentMemory = new Map();
+const recentKey = memberId => `jfp_recent_stickers_${memberId ?? 0}`;
+
+function recentStickers(memberId = state.memberId) {
+  const key = recentKey(memberId);
+  let list = null;
+  try { list = JSON.parse(store.get(key) ?? 'null'); } catch { list = null; }
+  if (!Array.isArray(list)) list = recentMemory.get(key) || [];
+  return [...new Set(list.filter(isSticker))].slice(0, RECENT_LIMIT);
+}
+
+function rememberSticker(sticker, memberId = state.memberId) {
+  if (!isSticker(sticker)) return;
+  const key = recentKey(memberId);
+  const list = [sticker, ...recentStickers(memberId).filter(k => k !== sticker)].slice(0, RECENT_LIMIT);
+  recentMemory.set(key, list);
+  store.set(key, JSON.stringify(list));
+}
+
+/** 피커 첫 탭: 지금 고른 표정의 캐릭터 → 최근 사용(있으면) → 고양이. */
+function initialStickerTab(selected) {
+  if (isSticker(selected)) return stickerChar(selected);
+  return recentStickers().length ? RECENT_TAB : STICKER_CHARACTERS[0].id;
+}
+
+// ----- 날짜 스티커 상태 -----
+
+const confirmedDaySticker = date => state.dayStickers.get(date)?.sticker ?? null;
+/** 화면에 보일 날짜 스티커(응답을 기다리는 로컬 값 우선). */
+const shownSticker = date => (pendingDayStickers.has(date) ? pendingDayStickers.get(date) : confirmedDaySticker(date));
+
+/** 서버 확정값을 반영한다. 이미 반영한 것보다 오래된 rev면 버리고 false. */
+function applyDayStickerChange(date, record, rev) {
+  if (Number.isInteger(rev)) {
+    const floor = Math.max(dayStickerRevs.get(date) ?? -Infinity, dayStickerFloor ?? -Infinity);
+    if (rev < floor) return false;
+    dayStickerRevs.set(date, rev);
+  }
+  if (record && isSticker(record.sticker)) state.dayStickers.set(date, record);
+  else state.dayStickers.delete(date);
+  return true;
+}
+
+/** bootstrap의 day_stickers로 확정본을 바꾼다. 그 rev보다 새로 반영한 날짜는 지금 값을 지킨다. */
+function applyBootstrapStickers(list, rev) {
+  const next = new Map();
+  for (const record of Array.isArray(list) ? list : []) {
+    if (record && typeof record.target_date === 'string' && isSticker(record.sticker)) next.set(record.target_date, record);
+  }
+  if (Number.isInteger(rev)) {
+    for (const [date, known] of dayStickerRevs) {
+      if (known <= rev) { dayStickerRevs.delete(date); continue; }
+      const local = state.dayStickers.get(date);
+      if (local) next.set(date, local); else next.delete(date);
+    }
+    dayStickerFloor = rev;
+  }
+  state.dayStickers = next;
+}
+
+function clearDayStickers() {
+  state.dayStickers = new Map();
+  pendingDayStickers.clear();
+  inFlightDayStickers.clear();
+  queuedDayStickers.clear();
+  dayStickerRevs.clear();
+  dayStickerFloor = null;
+  dayStickerGeneration++;
+}
+
+/** 날짜 스티커를 바로 화면에 붙이고(null = 빼기), 같은 날짜의 요청은 하나씩 순서대로 보낸다. */
+function setDaySticker(date, sticker) {
+  if (shownSticker(date) === sticker) return;
+  pendingDayStickers.set(date, sticker);
+  renderSafely();
+  if (inFlightDayStickers.has(date)) { queuedDayStickers.set(date, sticker); return; }
+  sendDaySticker(date, sticker);
+}
+
+async function sendDaySticker(date, sticker) {
+  inFlightDayStickers.add(date);
+  const memberId = state.memberId;
+  const generation = dayStickerGeneration;
+  try {
+    const path = `/api/day-stickers/${encodeURIComponent(date)}`;
+    const result = sticker
+      ? await api(path, 'PUT', { sticker, member_id: memberId })
+      : await api(path, 'DELETE');
+    if (generation !== dayStickerGeneration) return;
+    applyDayStickerChange(date, sticker ? result.day_sticker : null, result.rev);
+    if (sticker) rememberSticker(sticker, memberId);
+  } catch (error) {
+    if (generation !== dayStickerGeneration) return;
+    // 이어서 보낼 값이 있으면 그 결과가 화면을 정한다. 아니면 서버 확정값으로 되돌리고 날짜와 함께 알린다.
+    if (!queuedDayStickers.has(date)) {
+      notify(`${dayLabel(date)} 스티커를 ${sticker ? '붙이지' : '빼지'} 못했어요. ${error.message}`, 5000);
+    }
+  }
+  inFlightDayStickers.delete(date);
+  if (queuedDayStickers.has(date)) {
+    const next = queuedDayStickers.get(date);
+    queuedDayStickers.delete(date);
+    if (next !== confirmedDaySticker(date)) { sendDaySticker(date, next); return; }
+  }
+  pendingDayStickers.delete(date);
+  renderSafely();
+}
+
+// ----- 공용 피커 -----
+
+// day: 날짜 피커(모바일 바텀시트·데스크톱 대화상자), comment: 일정 상세 드로어 안 인라인 피커
+const pickerState = {
+  day: null, // { date, tab }
+  comment: { open: false, tab: null, selected: null },
+};
+
+function stickerPicker(kind, tab, selected) {
+  const prefix = kind === 'day' ? 'dayStk' : 'cmtStk';
+  const tabs = [[RECENT_TAB, '최근 사용'], ...STICKER_CHARACTERS.map(c => [c.id, c.name])];
+  const tabButtons = tabs.map(([id, name]) => {
+    const on = id === tab;
+    const neutral = `${id}-${pad(STICKER_NEUTRAL)}`;
+    const face = id === RECENT_TAB
+      ? '<span class="stk-tab-glyph" aria-hidden="true">◷</span>'
+      : `${stickerImg(neutral, 'stk-tab-img', 30)}<span class="stk-text">${esc(name)}</span>`;
+    return `<button type="button" role="tab" class="stk-tab stk-host${id === RECENT_TAB ? '' : stickerHostState(neutral)}" id="${prefix}Tab-${id}" data-sticker-tab="${id}" data-picker="${kind}" aria-selected="${on}" aria-controls="${prefix}Panel" tabindex="${on ? 0 : -1}" aria-label="${esc(name)}" title="${esc(name)}">${face}</button>`;
+  }).join('');
+  const character = STICKER_CHARACTERS.find(c => c.id === tab);
+  const keys = character ? character.expressions.map((_, n) => `${character.id}-${pad(n + 1)}`) : recentStickers();
+  const cells = keys.map(key => {
+    const label = stickerLabel(key);
+    return `<button type="button" class="stk-cell stk-host${stickerHostState(key)}" data-pick-sticker="${key}" data-picker="${kind}" aria-pressed="${key === selected}" aria-label="${esc(label)}" title="${esc(label)}">${stickerImg(key, 'stk-cell-img', 56)}<span class="stk-text">${esc(character ? stickerExpression(key) : label)}</span></button>`;
+  }).join('');
+  const body = cells ? `<div class="stk-grid">${cells}</div>` : '<p class="stk-empty">아직 최근 사용한 표정이 없어요.</p>';
+  return `<div class="stk-tabs" role="tablist" aria-label="스티커 캐릭터">${tabButtons}</div>
+ <div class="stk-panel" role="tabpanel" id="${prefix}Panel" aria-labelledby="${prefix}Tab-${tab}">${body}</div>`;
+}
+
+/** 선택일 헤더의 스티커 버튼: 스마일 아이콘을 늘 바닥에 두고, 붙인 스티커 PNG를 위에 겹친다(실패하면 스마일이 드러난다). */
+function stickerTrigger(date) {
+  const key = shownSticker(date);
+  const label = key ? `${dayLabel(date)} 스티커 ${stickerLabel(key)} · 바꾸기` : `${dayLabel(date)} 스티커 붙이기`;
+  return `<button type="button" class="stk-trigger stk-host${key ? ` has-stk${stickerHostState(key)}` : ''}" data-action="day-sticker" aria-haspopup="dialog" aria-label="${esc(label)}" title="${esc(label)}"><svg class="ico stk-smile" aria-hidden="true"><use href="#i-smile"></use></svg>${key ? stickerImg(key, 'stk-trigger-img', 32) : ''}</button>`;
+}
+
+function dayPickerContent() {
+  const { date, tab } = pickerState.day;
+  const current = shownSticker(date);
+  const titleId = isMobile() ? 'mobileSheetTitle' : 'stickerDialogTitle';
+  return `${closeButton()}<h2 id="${titleId}">${dayLabel(date)} 스티커</h2>
+ <p class="stk-note">${current ? `지금 붙은 표정 · <b>${esc(stickerLabel(current))}</b>` : '날짜에 붙일 표정을 골라 주세요. 팀 모두에게 보여요.'}</p>
+ ${stickerPicker('day', tab, current)}
+ ${current ? '<button type="button" class="btn stk-remove" data-action="day-sticker-remove">스티커 빼기</button>' : ''}`;
+}
+
+let stickerDialogHtml = '';
+function renderStickerDialog() {
+  const dialog = $('stickerDialog');
+  if (!pickerState.day) return;
+  const html = dayPickerContent();
+  if (html === stickerDialogHtml && dialog.innerHTML.trim()) return; // 같은 내용이면 그대로 둔다(이미지 깜빡임 방지)
+  const focused = dialog.contains(document.activeElement) ? dataMarker(document.activeElement) : '';
+  stickerDialogHtml = html;
+  dialog.innerHTML = html;
+  if (dialog.open) hostNotices();
+  if (focused) dialog.querySelector(focused)?.focus({ preventScroll: true });
+}
+
+function focusPicker(root) {
+  (root.querySelector('[data-pick-sticker][aria-pressed="true"]') || root.querySelector('[role=tab][aria-selected="true"]'))
+    ?.focus({ preventScroll: true });
+}
+
+function openDayStickerPicker(date = state.selectedDate) {
+  pickerState.day = { date, tab: initialStickerTab(shownSticker(date)) };
+  if (isMobile()) { openSheet('sticker'); return; }
+  stickerDialogHtml = '';
+  renderStickerDialog();
+  show($('stickerDialog'));
+  focusPicker($('stickerDialog'));
+}
+
+function closeDayStickerPicker() {
+  if ($('stickerDialog').open) $('stickerDialog').close();
+  if ($('mobileSheet').open && sheetKind === 'sticker') $('mobileSheet').close();
+}
+
+/** 날짜 피커가 열려 있으면 다시 그린다(다른 팀원의 변경 반영). 내용이 같으면 건너뛴다. */
+function refreshDayStickerPicker() {
+  if (!pickerState.day) return;
+  if ($('stickerDialog').open) renderStickerDialog();
+}
+
+function pickDaySticker(key) {
+  if (!pickerState.day) return;
+  const { date } = pickerState.day;
+  // 다른 표정이면 바로 붙이고 닫는다. 같은 표정이면 요청 없이 닫기만 한다.
+  if (shownSticker(date) !== key) setDaySticker(date, key);
+  closeDayStickerPicker();
+}
+
+// ----- 댓글 스티커 (드로어 안 인라인 피커 + 입력바 위 미리보기) -----
+
+function resetCommentSticker() {
+  pickerState.comment = { open: false, tab: null, selected: null };
+}
+
+const commentPickerHtml = new WeakMap(); // 피커 요소 → 마지막으로 그린 내용(같으면 다시 그리지 않는다)
+
+function renderCommentSticker() {
+  const picker = $('commentStickerPicker');
+  const preview = $('commentStickerPreview');
+  if (!picker || !preview) return;
+  const { open, tab, selected } = pickerState.comment;
+  const toggle = $('drawer').querySelector('[data-action="comment-sticker"]');
+  toggle?.setAttribute('aria-expanded', String(open));
+  picker.hidden = !open;
+  const html = open ? stickerPicker('comment', tab, selected) : '';
+  if (commentPickerHtml.get(picker) !== html) { picker.innerHTML = html; commentPickerHtml.set(picker, html); }
+  preview.hidden = !selected;
+  preview.className = `stk-preview stk-host${selected ? stickerHostState(selected) : ''}`;
+  preview.innerHTML = selected ? `${stickerImg(selected, 'stk-preview-img', 48, `스티커 ${stickerLabel(selected)}`)}<span class="stk-preview-name">${esc(stickerLabel(selected))}</span>
+ <button type="button" class="iconbtn" data-action="comment-sticker-clear" aria-label="스티커 빼기">${icon('x')}</button>` : '';
+}
+
+function toggleCommentPicker(open = !pickerState.comment.open) {
+  const current = pickerState.comment;
+  pickerState.comment = { ...current, open, tab: open ? current.tab || initialStickerTab(current.selected) : current.tab };
+  if (open) $('commentForm')?.elements.body.blur(); // 열 때 키보드를 내린다
+  renderCommentSticker();
+  if (open) $('commentStickerPicker')?.scrollIntoView({ block: 'nearest' });
+}
+
+function pickCommentSticker(key) {
+  pickerState.comment = { ...pickerState.comment, open: false, selected: key };
+  renderCommentSticker();
+  $('drawer').querySelector('[data-action="comment-sticker"]')?.focus({ preventScroll: true });
+}
+
+/** 피커 탭 전환(클릭·방향키 공용). */
+function selectStickerTab(kind, tab) {
+  if (kind === 'day' && pickerState.day) {
+    pickerState.day.tab = tab;
+    if ($('stickerDialog').open) renderStickerDialog(); else if ($('mobileSheet').open) renderSheet();
+  } else if (kind === 'comment') {
+    pickerState.comment.tab = tab;
+    renderCommentSticker();
+  }
+  const root = kind === 'comment' ? $('commentStickerPicker') : ($('stickerDialog').open ? $('stickerDialog') : $('mobileSheet'));
+  root?.querySelector(`[data-sticker-tab="${CSS.escape(tab)}"]`)?.focus({ preventScroll: true });
+}
+
 // ---------- 화면 ----------
 
 function filtered() {
@@ -573,8 +887,26 @@ function filterControls() {
  <select data-filter="assignee" aria-label="담당자 필터">${options([['', '모든 담당자'], ...state.members.map(m => [m.id, m.name]), ['none', '미지정']], state.assignee)}</select>`;
 }
 
+/** 모바일 달력의 배치(같은 달·주·접힘인지)와, 스티커가 있는 주의 모양(칸 높이가 20px 늘어나는 주). */
+function mobileCalendarRange() {
+  if (state.calWeek) return { start: addDays(state.selectedDate, -utc(state.selectedDate).getUTCDay()), length: 7 };
+  const first = new Date(Date.UTC(state.year, state.month, 1));
+  const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
+  return {
+    start: addDays(first.toISOString().slice(0, 10), -first.getUTCDay()),
+    length: Math.ceil((first.getUTCDay() + last) / 7) * 7,
+  };
+}
+const stickerWeeks = (start, length) => Array.from({ length: length / 7 }, (_, w) =>
+  Array.from({ length: 7 }, (_, d) => shownSticker(addDays(start, w * 7 + d))).some(Boolean));
+
+let calendarShape = null; // 마지막으로 그린 모바일 달력 { key, sig }
+
 function renderView() {
   const list = filtered();
+  // 스티커 때문에 주 높이가 바뀌면, 아젠다로 스크롤해 둔 사용자의 화면이 밀리지 않게 선택일 헤더 위치를 지킨다.
+  const previousShape = calendarShape;
+  const anchorTop = window.scrollY > 0 ? $('view').querySelector('.m-agenda-head')?.getBoundingClientRect().top : undefined;
   let html = { board: boardView, calendar: calendarView, cutoffs: cutoffView, readings: readingsView }[state.view](list);
   const mobile = isMobile();
   const strip = mobile && state.view !== 'readings';
@@ -582,12 +914,23 @@ function renderView() {
   if (mobile && ['board', 'cutoffs'].includes(state.view)) html = `<div class="m-content">${html}</div>`;
   $('view').innerHTML = (strip ? peopleStrip() : '') + html;
   if (scroll) $('view').querySelector('.m-people').scrollLeft = scroll;
+  calendarShape = null;
+  if (mobile && state.view === 'calendar') {
+    const { start, length } = mobileCalendarRange();
+    calendarShape = { key: `${start}:${length}`, sig: stickerWeeks(start, length).map(Number).join('') };
+    // 달·주 이동과 접기/펼치기는 배치 키가 바뀌므로 보정하지 않는다.
+    if (anchorTop !== undefined && previousShape?.key === calendarShape.key && previousShape.sig !== calendarShape.sig) {
+      const head = $('view').querySelector('.m-agenda-head');
+      if (head) window.scrollBy(0, head.getBoundingClientRect().top - anchorTop);
+    }
+  }
   if (state.view === 'calendar') {
     for (const item of list) {
       if (itemCoversDate(item, state.selectedDate) && item.comment_count && !commentCache.has(item.id)) loadComments(item.id);
     }
   }
   renderMobileChrome();
+  refreshDayStickerPicker();
 }
 
 // ---------- 모바일 전용 화면 (≤600px) ----------
@@ -626,18 +969,10 @@ function mobileCalendarView(list) {
   const now = today();
   const selected = state.selectedDate;
   const week = state.calWeek;
-  let start;
-  let length;
-  if (week) {
-    start = addDays(selected, -utc(selected).getUTCDay());
-    length = 7;
-  } else {
-    const first = new Date(Date.UTC(state.year, state.month, 1));
-    const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
-    start = addDays(first.toISOString().slice(0, 10), -first.getUTCDay());
-    length = Math.ceil((first.getUTCDay() + last) / 7) * 7;
-  }
+  const { start, length } = mobileCalendarRange();
   const weeks = Array.from({ length: length / 7 }, (_, w) => rangeWeek(sorted, addDays(start, w * 7)));
+  // 스티커가 하나라도 있는 주는 7칸 모두 위쪽에 스티커 자리(20px)를 둔다.
+  const stickered = stickerWeeks(start, length);
   const cells = Array.from({ length }, (_, n) => {
     const key = addDays(start, n);
     const date = utc(key);
@@ -665,8 +1000,10 @@ function mobileCalendarView(list) {
       + (extra ? `<span class="m-more${tight ? ' m-wide' : ''}">+${extra}</span>` : '')
       + (tight ? `<span class="m-more m-narrow">+${extra + 1}</span>` : '');
     const dow = date.getUTCDay();
-    const classes = ['m-day', L ? `lanes-${L}` : '', date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
-    return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}, 일정 ${items.length}건, 완료 ${done}건"><span class="m-num">${date.getUTCDate()}</span>${lanes}<span class="m-marks${tight ? ' m-tight' : ''}" aria-hidden="true">${marks}</span></button>`;
+    const sticker = shownSticker(key);
+    const classes = ['m-day', L ? `lanes-${L}` : '', stickered[Math.floor(n / 7)] ? 'stk' : '', date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
+    const stickerText = sticker ? `, 스티커 ${stickerLabel(sticker)}` : '';
+    return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}${esc(stickerText)}, 일정 ${items.length}건, 완료 ${done}건">${sticker ? stickerImg(sticker, 'm-day-sticker', 18) : ''}<span class="m-num">${date.getUTCDate()}</span>${lanes}<span class="m-marks${tight ? ' m-tight' : ''}" aria-hidden="true">${marks}</span></button>`;
   }).join('');
   const step = week ? 'week' : 'month';
   const nav = n => `<button class="iconbtn m-nav" data-${step}="${n}" aria-label="${n < 0 ? '이전' : '다음'} ${week ? '주' : '달'}">${icon(n < 0 ? 'left' : 'right')}</button>`;
@@ -683,8 +1020,9 @@ function mobileAgenda(items) {
   const clear = active ? `<div class="m-chips"><button class="m-clear" data-action="reset"><span>${state.category ? `${esc(categories[state.category])} · ` : ''}필터 해제 ×</span></button></div>` : '';
   const groups = [...new Set(items.map(i => i.category))].map(category => `<section class="m-group ${category}" aria-label="${categories[category]}"><h3 class="m-cat"><i class="dot"></i>${categories[category]}</h3>${items.filter(i => i.category === category).map(mobileRow).join('')}</section>`).join('');
   const hasItems = state.items.some(i => itemCoversDate(i, key));
-  return `<div class="m-agenda-head" aria-live="polite"><div class="flex"><h2 id="feedDate" tabindex="-1">${dayLabel(key)}</h2>${key === today() ? '<span class="m-tag">오늘</span>' : ''}</div>
- <div class="m-progress"><i class="m-ring" style="--p:${Math.round(done / (items.length || 1) * 100)}%"></i>완료 ${done}/${items.length}</div></div>${clear}
+  // 스티커 버튼은 aria-live 영역 밖에 둔다(다시 그릴 때마다 버튼 이름을 반복해 읽지 않게).
+  return `<div class="m-agenda-head"><div class="m-agenda-live" aria-live="polite"><div class="flex"><h2 id="feedDate" tabindex="-1">${dayLabel(key)}</h2>${key === today() ? '<span class="m-tag">오늘</span>' : ''}</div>
+ <div class="m-progress"><i class="m-ring" style="--p:${Math.round(done / (items.length || 1) * 100)}%"></i>완료 ${done}/${items.length}</div></div>${stickerTrigger(key)}</div>${clear}
  ${groups || `<div class="empty m-empty"><p>${hasItems ? '필터에 맞는 일정이 없습니다.' : '이 날의 일정이 없습니다.'}</p><button class="m-link" data-new-date="${key}">+ 이 날 일정 추가</button></div>`}`;
 }
 
@@ -721,12 +1059,15 @@ function mobileReadingsView() {
 // ---------- 모바일 바텀시트 (필터 · 팀원 전환) ----------
 
 let sheetKind = 'filters';
+let sheetHtml = ''; // 마지막으로 그린 시트 내용(같으면 다시 그리지 않는다)
 
 function openSheet(kind) {
   sheetKind = kind;
+  sheetHtml = '';
   renderSheet();
   show($('mobileSheet'));
   const sheet = $('mobileSheet');
+  if (kind === 'sticker') { focusPicker(sheet); return; }
   const first = kind === 'profile'
     ? sheet.querySelector('[data-switch-member][aria-pressed="true"]') || sheet.querySelector('[data-switch-member]')
     : sheet.querySelector('[data-category]');
@@ -735,12 +1076,13 @@ function openSheet(kind) {
 
 function renderSheet() {
   const sheet = $('mobileSheet');
-  const focused = sheet.contains(document.activeElement) && document.activeElement !== sheet ? document.activeElement : null;
-  const marker = focused && dataMarker(focused);
-  const scroll = sheet.scrollTop;
   let title;
   let body;
-  if (sheetKind === 'profile') {
+  let html;
+  if (sheetKind === 'sticker') {
+    if (!pickerState.day) return;
+    html = dayPickerContent();
+  } else if (sheetKind === 'profile') {
     title = '팀원 전환';
     const { settings } = state;
     body = `<p class="m-note">댓글과 잠언 체크인에 사용할 팀원을 선택하세요.</p>
@@ -755,7 +1097,15 @@ function renderSheet() {
  <div class="m-sheet-foot"><button class="btn" data-action="reset">초기화</button><button class="btn primary" data-close>적용</button></div>
  <p class="m-online" id="sheetOnline" data-state="${esc($('online').dataset.state)}" role="status"><i class="dot"></i><span>${esc($('onlineText').textContent)}</span></p>`;
   }
-  sheet.innerHTML = `${closeButton()}<h2 id="mobileSheetTitle">${title}</h2>${body}`;
+  html ??= `${closeButton()}<h2 id="mobileSheetTitle">${title}</h2>${body}`;
+  // 스티커 시트는 같은 내용이면 건너뛴다: 동기화로 자주 다시 그려도 이미지가 깜빡이지 않는다.
+  // (다른 시트는 연결 상태·알림 패널을 DOM에서 직접 고치므로 늘 다시 그린다.)
+  if (sheetKind === 'sticker' && html === sheetHtml && sheet.innerHTML.trim()) return;
+  const focused = sheet.contains(document.activeElement) && document.activeElement !== sheet ? document.activeElement : null;
+  const marker = focused && dataMarker(focused);
+  const scroll = sheet.scrollTop;
+  sheetHtml = html;
+  sheet.innerHTML = html;
   if (sheet.open) hostNotices();
   sheet.scrollTop = scroll;
   if (marker) sheet.querySelector(marker)?.focus({ preventScroll: true });
@@ -831,7 +1181,9 @@ function calendarView(list) {
       }).join('');
       const hidden = covering.filter(s => s.lane >= RANGE_LANES).length + Math.max(0, singles.length - limit);
       const more = hidden ? `<button class="calmore" data-select-date="${key}" data-slot="more">+${hidden}개 더보기</button>` : '';
-      return `<div class="daycell ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${key}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${slots}${chips}${more}</div>`;
+      const sticker = shownSticker(key);
+      const dayName = esc(sticker ? `${key}, 스티커 ${stickerLabel(sticker)}` : key);
+      return `<div class="daycell ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${dayName}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${sticker ? stickerImg(sticker, 'day-sticker', 24) : ''}${slots}${chips}${more}</div>`;
     }).join('');
     // 보이는 막대: 주 단위 7열 오버레이. 클릭은 위 투명 버튼이 받는다.
     const bars = week.segments.filter(s => s.lane < RANGE_LANES).map(s => {
@@ -863,7 +1215,8 @@ function calendarFeed(items) {
  <button class="link feed-retry" data-retry-comments="${i.id}" ${commentCache.get(i.id)?.failed ? '' : 'hidden'}>댓글 다시 불러오기</button>`;
   }).join('');
   const hasItems = state.items.some(i => itemCoversDate(i, state.selectedDate));
-  return `<div class="calendar-tools feed-heading" aria-live="polite"><h2 id="feedDate">${heading}</h2>${state.selectedDate === today() ? '<span class="today-badge">오늘</span>' : ''}</div>
+  // 스티커 버튼은 aria-live 영역(.feed-heading) 바깥 형제로 둔다(VoiceOver 반복 낭독 방지).
+  return `<div class="feed-head-row"><div class="calendar-tools feed-heading" aria-live="polite"><h2 id="feedDate">${heading}</h2>${state.selectedDate === today() ? '<span class="today-badge">오늘</span>' : ''}</div>${stickerTrigger(state.selectedDate)}</div>
  <div class="feed-summary" aria-live="polite"><span>일정 ${items.length}</span><span>${icon('chat')} 댓글 <span id="feedCommentTotal">${count}</span></span></div>
  ${rows || `<p class="empty">${hasItems ? '필터에 맞는 일정이 없습니다.' : '이 날의 일정이 없습니다.'}</p>`}
  <button class="btn feed-add" data-new-date="${state.selectedDate}">${icon('plus')}이 날 일정 추가</button>`;
@@ -924,7 +1277,7 @@ function show(dialog) {
 }
 
 /** 자동 알람이 덮어쓰면 안 되는 편집·설정 모달. */
-const BUSY_DIALOGS = ['drawer', 'entry', 'settings', 'access', 'mobileSheet'];
+const BUSY_DIALOGS = ['drawer', 'entry', 'settings', 'access', 'mobileSheet', 'stickerDialog'];
 const AUTO_READING_MODES = new Set(['alarm', 'missed', 'snooze']);
 let pendingAutoReading = null;
 
@@ -968,6 +1321,7 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
   if (dialog.id === 'drawer') {
     flushDrawer();
     state.itemId = null;
+    resetCommentSticker();
     if (drawerOrigin) {
       const { id, slot, date } = drawerOrigin;
       // 기간 일정은 여러 날에 칩이 있으므로, 실제로 눌렀던 날짜의 칩으로 돌아간다.
@@ -977,11 +1331,25 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
     }
   }
   if (dialog.id === 'alarm') { state.reading = null; stopFlash(); }
+  if (dialog.id === 'stickerDialog' || (dialog.id === 'mobileSheet' && sheetKind === 'sticker')) {
+    pickerState.day = null;
+    stickerDialogHtml = '';
+    sheetHtml = '';
+    // 피커를 닫으면 (다시 그려진) 선택일 헤더의 스티커 버튼으로 돌아간다. 스크롤은 움직이지 않는다.
+    $('view').querySelector('[data-action="day-sticker"]')?.focus({ preventScroll: true });
+  }
   // 입장 코드 창은 코드를 확인하기 전에는 닫히지 않는다(브라우저가 Esc로 강제로 닫은 경우 포함).
   if (dialog.id === 'access' && accessResolve) queueMicrotask(() => { if (accessResolve) show(dialog); });
   if (BUSY_DIALOGS.includes(dialog.id)) queueMicrotask(flushPendingReading);
 }));
 $('access').addEventListener('cancel', event => event.preventDefault());
+// 첫 Esc는 열린 댓글 스티커 피커만 접고, 두 번째 Esc가 드로어를 닫는다.
+$('drawer').addEventListener('cancel', event => {
+  if (!pickerState.comment.open) return;
+  event.preventDefault();
+  toggleCommentPicker(false);
+  $('drawer').querySelector('[data-action="comment-sticker"]')?.focus({ preventScroll: true });
+});
 
 let toastTimer;
 function notify(message, duration = 2600) {
@@ -1210,6 +1578,7 @@ function openDrawer(id) {
   state.itemId = id;
   state.comments = [];
   state.customAlarm = false;
+  resetCommentSticker(); // 다른 일정으로 바뀌면 고르던 댓글 스티커를 버린다
   const property = (name, value, wide) => `<dt${wide ? ' class="wide"' : ''}>${name}</dt><dd${wide ? ' class="wide"' : ''}>${value}</dd>`;
   const select = (label, key, choices) => `<select class="input" data-property="${key}" aria-label="${label}">${choices}</select>`;
   $('drawer').innerHTML = `${closeButton()}<span id="drawerTag"></span><h2 class="sr" id="drawerTitle">일정 상세</h2>
@@ -1225,11 +1594,14 @@ function openDrawer(id) {
  <h3>체크리스트 <span class="muted small" id="checkProgress"></span></h3><div id="checklist"></div>
  <form class="inline-form" id="checklistForm"><input class="input grow" name="text" aria-label="체크리스트 항목" placeholder="할 일 추가…" required maxlength="200"><button class="btn">추가</button></form>
  <hr class="divider"><h3>팀 댓글 <span class="muted small" id="commentCount"></span></h3><div id="commentList"></div>
- <form id="commentForm" class="inline-form"><input class="input grow" name="body" aria-label="팀 댓글" placeholder="팀 댓글 작성…" required maxlength="500"><button class="btn" type="submit">등록</button></form>
+ <div class="stk-preview stk-host" id="commentStickerPreview" hidden></div>
+ <form id="commentForm" class="inline-form comment-form"><input class="input grow" name="body" aria-label="팀 댓글" placeholder="팀 댓글 작성…" maxlength="500"><button class="iconbtn stk-toggle" type="button" data-action="comment-sticker" aria-expanded="false" aria-controls="commentStickerPicker" aria-label="표정 스티커" title="표정 스티커">${icon('smile')}</button><button class="btn" type="submit">등록</button></form>
+ <div class="stk-inline-picker" id="commentStickerPicker" hidden></div>
  <hr class="divider"><button class="btn danger" data-action="delete">일정 삭제</button>`;
   show($('drawer'));
   syncDrawer();
   renderComments();
+  renderCommentSticker();
   loadComments(id);
 }
 
@@ -1414,11 +1786,25 @@ function addComment(comment) {
   renderComments();
 }
 
+/**
+ * 댓글 본문: 작성자·시각 → 스티커 이미지 → (4px) → 실제 본문.
+ * 스티커만 보낸 댓글의 대체 문구('(스티커) 고양이·눈치')는 숨겨 두고, 이미지를 못 불러오면 .sticker-failed가 다시 보여 준다.
+ */
+function commentContent(c) {
+  const text = c.body ?? '';
+  const sticker = isSticker(c.sticker) ? c.sticker : null;
+  if (!sticker) return `<p>${esc(text)}</p>`;
+  const fallback = stickerFallback(sticker);
+  const only = !text.trim() || text.trim() === fallback;
+  return `${stickerImg(sticker, 'comment-sticker', 84, `스티커 ${stickerLabel(sticker)}`)}<p class="stk-fallback">${esc(fallback)}</p>${only ? '' : `<p>${esc(text)}</p>`}`;
+}
+const commentHost = c => (isSticker(c.sticker) ? ` has-stk stk-host${stickerHostState(c.sticker)}` : '');
+
 function renderComments() {
   if (!$('commentList')) return;
   $('commentCount').textContent = state.comments.length || '';
-  const sent = state.comments.map(c => `<div class="comment">${avatar(c.member_name ? c : null)}<div><strong>${esc(c.member_name ?? '알 수 없음')}</strong><time>${shortDate(c.created_at.slice(0, 10))} ${esc(c.created_at.slice(11, 16))}</time><p>${esc(c.body)}</p></div></div>`).join('');
-  const sending = (sendingComments.get(state.itemId) || []).map(e => `<div class="comment ${e.failed ? 'failed' : 'sending'}" style="opacity:${e.failed ? 1 : 0.6}">${avatar(e.author)}<div><strong>${esc(e.author?.name ?? '나')}</strong><time>${e.failed ? '전송 실패' : '전송 중…'}</time><p>${esc(e.body)}</p>${e.failed ? `<button class="link" type="button" data-resend-comment="${e.key}">다시 보내기</button>` : ''}</div></div>`).join('');
+  const sent = state.comments.map(c => `<div class="comment${commentHost(c)}">${avatar(c.member_name ? c : null)}<div><strong>${esc(c.member_name ?? '알 수 없음')}</strong><time>${shortDate(c.created_at.slice(0, 10))} ${esc(c.created_at.slice(11, 16))}</time>${commentContent(c)}</div></div>`).join('');
+  const sending = (sendingComments.get(state.itemId) || []).map(e => `<div class="comment ${e.failed ? 'failed' : 'sending'}${commentHost(e)}" style="opacity:${e.failed ? 1 : 0.6}">${avatar(e.author)}<div><strong>${esc(e.author?.name ?? '나')}</strong><time>${e.failed ? '전송 실패' : '전송 중…'}</time>${commentContent(e)}${e.failed ? `<button class="link" type="button" data-resend-comment="${e.key}">다시 보내기</button>` : ''}</div></div>`).join('');
   $('commentList').innerHTML = (sent + sending) || '<p class="small muted">첫 댓글을 남겨 주세요.</p>';
 }
 
@@ -1430,9 +1816,13 @@ async function sendComment(itemId, entry) {
   entry.failed = false;
   renderComments();
   try {
-    const result = await api(`/api/items/${itemId}/comments`, 'POST', { member_id: entry.author?.id ?? state.memberId, body: entry.body });
+    const memberId = entry.author?.id ?? state.memberId;
+    const body = { member_id: memberId, body: entry.body };
+    if (entry.sticker) body.sticker = entry.sticker;
+    const result = await api(`/api/items/${itemId}/comments`, 'POST', body);
     const rest = (sendingComments.get(itemId) || []).filter(e => e !== entry);
     if (rest.length) sendingComments.set(itemId, rest); else sendingComments.delete(itemId);
+    if (entry.sticker) rememberSticker(entry.sticker, memberId);
     addComment(result.comment);
   } catch (error) {
     entry.failed = true;
@@ -1525,6 +1915,9 @@ function handleUnauthorized() {
   confirmedItems.clear();
   pendingPatches.clear();
   commentCache.clear();
+  clearDayStickers();
+  pickerState.day = null;
+  resetCommentSticker();
   state.itemId = null;
   Object.assign(state, {
     ready: false, items: [], members: [], devotional: null, calendar: null, settings: null,
@@ -1697,6 +2090,12 @@ function connect() {
   on('item_updated', itemChanged);
   on('item_deleted', ({ id }) => { removeItem(id); renderSafely(); engine.checkItems(); });
   on('comment_created', ({ comment }) => addComment(comment));
+  on('day_sticker_updated', ({ day_sticker: record, rev }) => {
+    if (record?.target_date && applyDayStickerChange(record.target_date, record, rev)) renderSafely();
+  });
+  on('day_sticker_deleted', ({ date, rev }) => {
+    if (typeof date === 'string' && applyDayStickerChange(date, null, rev)) renderSafely();
+  });
   on('member_created', ({ member: added }) => {
     if (!member(added.id)) state.members.push(added);
     renderSafely();
@@ -1798,6 +2197,19 @@ const actions = {
   'push-on': button => pushTask(button, enablePush(api, state.memberId), '휴대폰 알림을 켰어요. 테스트로 확인해 보세요.'),
   'push-off': button => pushTask(button, disablePush(api), '이 기기의 휴대폰 알림을 껐어요.'),
   'push-test': button => pushTask(button, testPush(api), '테스트 알림을 보냈어요. 잠시 뒤 휴대폰을 확인해 주세요.'),
+  'day-sticker': () => openDayStickerPicker(state.selectedDate),
+  'day-sticker-remove': () => {
+    if (!pickerState.day) return;
+    const { date } = pickerState.day;
+    setDaySticker(date, null);
+    closeDayStickerPicker();
+  },
+  'comment-sticker': () => toggleCommentPicker(),
+  'comment-sticker-clear': () => {
+    pickerState.comment = { ...pickerState.comment, selected: null };
+    renderCommentSticker();
+    $('drawer').querySelector('[data-action="comment-sticker"]')?.focus({ preventScroll: true });
+  },
   'install-dismiss': () => {
     store.set(INSTALL_HINT_KEY, '1');
     $('installHint').hidden = true;
@@ -1816,7 +2228,11 @@ document.addEventListener('click', event => {
   const d = button.dataset;
   if ('close' in d) { button.closest('dialog').close(); return; }
   if (!state.ready && d.action !== 'menu') return;
-  if (d.view) {
+  if (d.pickSticker) {
+    if (!isSticker(d.pickSticker)) return;
+    if (d.picker === 'comment') pickCommentSticker(d.pickSticker); else pickDaySticker(d.pickSticker);
+  } else if (d.stickerTab) selectStickerTab(d.picker, d.stickerTab);
+  else if (d.view) {
     go(d.view);
     if (!isMobile()) $('tabs').querySelector(`[data-view=${d.view}]`)?.focus({ preventScroll: true });
     else if (button.closest('#mobileTabbar')) window.scrollTo(0, 0);
@@ -1925,10 +2341,17 @@ const forms = {
     grantAccess();
   },
   async commentForm(form, data) {
-    if (!data.body.trim() || !state.itemId) return;
+    // 텍스트만 / 스티커만 / 텍스트+스티커 모두 보낼 수 있다.
+    const sticker = pickerState.comment.selected;
+    const text = (data.body || '').trim() ? data.body : '';
+    if ((!text && !sticker) || !state.itemId) return;
     form.reset();
-    form.elements.body.focus();
-    sendComment(state.itemId, { key: ++patchSeq, body: data.body, author: me(), failed: false });
+    resetCommentSticker();
+    renderCommentSticker();
+    // 모바일에서 스티커만 보낸 뒤에는 입력창에 포커스를 주지 않는다(키보드가 저절로 올라오지 않게).
+    if (text || !isMobile()) form.elements.body.focus();
+    else form.querySelector('[data-action="comment-sticker"]')?.focus({ preventScroll: true });
+    sendComment(state.itemId, { key: ++patchSeq, body: text, sticker, author: me(), failed: false });
   },
   async checklistForm(form, data) {
     const item = findItem(state.itemId);
@@ -2002,6 +2425,17 @@ document.addEventListener('input', event => {
   if (event.target.classList.contains('title-input')) growTitle();
 });
 
+// 스티커 피커 탭: 좌우 방향키(Home/End)로 옮기며 바로 연다.
+document.addEventListener('keydown', event => {
+  const tab = event.target.closest?.('[role=tab][data-sticker-tab]');
+  if (!tab || event.isComposing || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  const tabs = [...tab.parentElement.querySelectorAll('[role=tab][data-sticker-tab]')];
+  const index = tabs.indexOf(tab);
+  const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+  event.preventDefault();
+  selectStickerTab(tab.dataset.picker, tabs[(next + tabs.length) % tabs.length].dataset.stickerTab);
+});
+
 document.addEventListener('keydown', event => {
   if (event.target.classList?.contains('title-input') && event.key === 'Enter' && !event.isComposing) {
     event.preventDefault();
@@ -2021,6 +2455,8 @@ window.addEventListener('focus', () => { if (!$('alarm').open) stopFlash(); });
 // ---------- 시작 ----------
 
 const onViewport = () => {
+  // 날짜 스티커 피커는 모바일에선 바텀시트, 데스크톱에선 대화상자다: 경계를 넘으면 열린 쪽을 닫는다.
+  if (isMobile() && $('stickerDialog').open) $('stickerDialog').close();
   if (!isMobile() && $('mobileSheet').open) $('mobileSheet').close();
   if (state.ready) renderSafely();
 };
