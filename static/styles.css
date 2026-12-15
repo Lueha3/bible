@@ -1086,6 +1086,21 @@ textarea.input { resize: vertical; min-height: 82px; }
 .storage-warning[hidden] { display: none; }
 .storage-warning b { color: var(--cutoff); font-weight: 700; }
 
+/* 휴대폰 알림(Web Push) */
+.push-row > span:first-child { min-width: 0; }
+.push-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.install-hint {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 8px var(--pad);
+  background: var(--subtle-bg); color: var(--ink);
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px; line-height: 1.5;
+}
+.install-hint[hidden] { display: none; }
+.install-hint p { flex: 1; min-width: 0; margin: 0; }
+.install-hint small { color: var(--muted); }
+.m-sheet .m-push .setrow { border-top: 0; align-items: flex-start; flex-wrap: wrap; }
+
 /* 팀 입장 코드 */
 .entry.access { width: 380px; }
 .entry.access p { color: var(--muted); margin: 4px 0 14px; }

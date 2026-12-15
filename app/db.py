@@ -1,4 +1,6 @@
 """SQLite(로컬) 및 PostgreSQL/Neon(클라우드) 공용 스키마, 시드 데이터, 입력 검증, CRUD."""
+import base64
+import binascii
 import json
 import os
 import re
@@ -9,6 +11,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app import proverbs
 
@@ -85,6 +88,21 @@ CREATE TABLE IF NOT EXISTS sync_state (
 CREATE INDEX IF NOT EXISTS idx_items_due ON schedule_items(due_date, due_time);
 CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id);
 CREATE INDEX IF NOT EXISTS idx_items_alarm ON schedule_items(alarm_enabled, alarm_fired, due_date);
+CREATE TABLE IF NOT EXISTS push_log (
+    key TEXT PRIMARY KEY,
+    sent_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_push_member ON push_subscriptions(member_id);
 """
 
 PG_SCHEMA_STATEMENTS = (
@@ -145,11 +163,27 @@ PG_SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_items_due ON schedule_items(due_date, due_time)",
     "CREATE INDEX IF NOT EXISTS idx_comments_item ON item_comments(item_id)",
     "CREATE INDEX IF NOT EXISTS idx_items_alarm ON schedule_items(alarm_enabled, alarm_fired, due_date)",
-    # sync_state는 마지막에 만든다: 지연 초기화 프로브가 이 테이블의 존재로 '초기화 완료'를 판단한다.
     """CREATE TABLE IF NOT EXISTS sync_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         rev INTEGER NOT NULL DEFAULT 0
     )""",
+    # 휴대폰 알림(Web Push). push_subscriptions를 맨 마지막 테이블로 둔다:
+    # 지연 초기화 프로브가 이 테이블의 존재로 '최신 스키마'를 판단하므로, 구버전 DB도 한 번 마이그레이션된다.
+    """CREATE TABLE IF NOT EXISTS push_log (
+        key TEXT PRIMARY KEY,
+        sent_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id SERIAL PRIMARY KEY,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
+        user_agent TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_push_member ON push_subscriptions(member_id)",
 )
 
 # 하위 호환을 위해 기존 이름도 유지한다.
@@ -294,6 +328,57 @@ def _item_fields(conn, data):
     if "checklist" in data:
         fields["checklist_json"] = _checklist(data["checklist"])
     return fields
+
+
+# ---------- 휴대폰 알림(Web Push) 구독 검증 ----------
+
+PUSH_MAX_SUBSCRIPTIONS = 200
+PUSH_ENDPOINT_LIMIT = 1000
+# 정확히 일치해야 하는 호스트와, 점(.)으로 시작하는 '하위 도메인만' 허용하는 접미사.
+PUSH_EXACT_HOSTS = ("fcm.googleapis.com", "updates.push.services.mozilla.com")
+PUSH_SUFFIX_HOSTS = (".push.apple.com", ".notify.windows.com")
+_B64URL = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _push_host_allowed(host):
+    if host in PUSH_EXACT_HOSTS:
+        return True
+    for suffix in PUSH_SUFFIX_HOSTS:
+        if host.endswith(suffix) and len(host) > len(suffix):
+            return all(_HOST_LABEL.fullmatch(label) for label in host[:-len(suffix)].split("."))
+    return False
+
+
+def push_endpoint(value):
+    """브라우저 푸시 서비스 주소만 받는다(임의 서버로 요청을 보내는 SSRF 통로가 되지 않게)."""
+    if not isinstance(value, str) or not value or len(value) > PUSH_ENDPOINT_LIMIT:
+        raise ValidationError("알림 구독 주소가 올바르지 않습니다.")
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in value) or "\\" in value:
+        raise ValidationError("알림 구독 주소가 올바르지 않습니다.")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        raise ValidationError("알림 구독 주소가 올바르지 않습니다.")
+    host = (parts.hostname or "").lower()
+    if (parts.scheme != "https" or "@" in parts.netloc or parts.username is not None
+            or parts.password is not None or port not in (None, 443) or parts.fragment
+            or not _push_host_allowed(host)):
+        raise ValidationError("지원하지 않는 알림 구독 주소입니다.")
+    return value
+
+
+def _push_key(value, label, size):
+    if isinstance(value, str) and len(value) <= 200 and _B64URL.fullmatch(value):
+        raw = value.rstrip("=")
+        try:
+            decoded = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        except (binascii.Error, ValueError):
+            decoded = b""
+        if len(decoded) == size and (size != 65 or decoded[0] == 4):
+            return raw
+    raise ValidationError("알림 구독 키(%s)가 올바르지 않습니다." % label)
 
 
 # ---------- 알람 시각 ----------
@@ -639,7 +724,10 @@ class Database:
         return raw
 
     def _ensure_pg_ready(self, raw):
-        """프로세스당 1회: sync_state가 없을 때만 스키마·초기 데이터를 만든다."""
+        """프로세스당 1회: 최신 스키마의 마지막 테이블(push_subscriptions)이 없을 때만 스키마·초기 데이터를 만든다.
+
+        모든 문장이 IF NOT EXISTS / ON CONFLICT DO NOTHING이라 구버전 DB에 다시 돌려도 데이터와 rev는 그대로다.
+        """
         if self._pg_ready:
             return
         with self._ready_lock:
@@ -647,7 +735,7 @@ class Database:
                 return
             conn = self._wrap(raw)
             _set_autocommit(raw, True)
-            row = conn.execute("SELECT to_regclass('public.sync_state') AS reg").fetchone()
+            row = conn.execute("SELECT to_regclass('public.push_subscriptions') AS reg").fetchone()
             if row["reg"] is None:
                 _set_autocommit(raw, False)
                 try:
@@ -1064,3 +1152,123 @@ class Database:
                 CHECKIN_SELECT + " WHERE c.target_date = ? AND c.member_id = ?",
                 (target.isoformat(), member_id)).fetchone())
         return self._transact(run)
+
+    # 휴대폰 알림(Web Push) — 화면 데이터가 아니므로 rev를 올리지 않는다(bump=False).
+
+    _PUSH_COLUMNS = "id, endpoint, p256dh, auth, member_id, user_agent, created_at, updated_at"
+
+    def upsert_push_subscription(self, data):
+        if not isinstance(data, dict):
+            raise ValidationError("알림 구독 정보가 올바르지 않습니다.")
+        endpoint = push_endpoint(data.get("endpoint"))
+        keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
+        p256dh = _push_key(keys.get("p256dh", data.get("p256dh")), "p256dh", 65)
+        auth = _push_key(keys.get("auth", data.get("auth")), "auth", 16)
+        agent = data.get("user_agent") if isinstance(data.get("user_agent"), str) else ""
+        agent = "".join(ch for ch in agent if ch.isprintable())[:300]
+
+        def run(conn):
+            member_id = _member_id(conn, data.get("member_id"), "팀원")
+            if conn.is_postgres:
+                # 상한 확인과 추가를 직렬화한다(SQLite는 BEGIN IMMEDIATE가 이미 직렬화한다).
+                conn.execute("SELECT pg_advisory_xact_lock(7070708)")
+            now = _stamp()
+            exists = conn.execute("SELECT 1 FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
+            if not exists:
+                count = conn.execute("SELECT COUNT(*) AS n FROM push_subscriptions").fetchone()["n"]
+                extra = count - PUSH_MAX_SUBSCRIPTIONS + 1
+                if extra > 0:
+                    # 가장 오래 갱신되지 않은 구독부터 정리해 상한을 넘지 않게 한다.
+                    stale = [r["id"] for r in conn.execute(
+                        "SELECT id FROM push_subscriptions ORDER BY updated_at, id LIMIT ?", (extra,))]
+                    for stale_id in stale:
+                        conn.execute("DELETE FROM push_subscriptions WHERE id = ?", (stale_id,))
+            # member_id를 보내지 않은 재등록(서비스 워커의 pushsubscriptionchange)은 기존 팀원 연결을 지킨다.
+            member_sql = ("excluded.member_id" if "member_id" in data
+                          else "COALESCE(excluded.member_id, push_subscriptions.member_id)")
+            conn.execute(
+                "INSERT INTO push_subscriptions (endpoint, p256dh, auth, member_id, user_agent, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (endpoint) DO UPDATE SET"
+                " p256dh = excluded.p256dh, auth = excluded.auth, member_id = " + member_sql + ","
+                " user_agent = excluded.user_agent, updated_at = excluded.updated_at",
+                (endpoint, p256dh, auth, member_id, agent, now, now))
+            return dict(conn.execute(
+                "SELECT %s FROM push_subscriptions WHERE endpoint = ?" % self._PUSH_COLUMNS, (endpoint,)).fetchone())
+        return self._transact(run, bump=False)
+
+    def delete_push_subscriptions(self, endpoints):
+        endpoints = [e for e in (endpoints or []) if isinstance(e, str) and e]
+        if not endpoints:
+            return 0
+
+        def run(conn):
+            return sum(conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (e,)).rowcount or 0
+                       for e in endpoints)
+        return self._transact(run, bump=False)
+
+    def list_push_subscriptions(self, member_ids=None, exclude_member_id=None):
+        where, params = [], []
+        if member_ids is not None:
+            ids = [int(i) for i in member_ids if isinstance(i, int) and not isinstance(i, bool)]
+            if not ids:
+                return []
+            where.append("member_id IN (%s)" % ", ".join("?" * len(ids)))
+            params.extend(ids)
+        if exclude_member_id is not None:
+            where.append("(member_id IS NULL OR member_id <> ?)")
+            params.append(exclude_member_id)
+        sql = "SELECT %s FROM push_subscriptions" % self._PUSH_COLUMNS
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        return self._read(lambda conn: [dict(r) for r in conn.execute(sql + " ORDER BY id", params)])
+
+    def get_push_subscription(self, endpoint):
+        if not isinstance(endpoint, str) or not endpoint:
+            return None
+        row = self._read(lambda conn: conn.execute(
+            "SELECT %s FROM push_subscriptions WHERE endpoint = ?" % self._PUSH_COLUMNS, (endpoint,)).fetchone())
+        return dict(row) if row else None
+
+    def claim_push(self, key):
+        """발송 권한을 원자적으로 선점한다. 처음 선점한 요청만 True(여러 크론·인스턴스 중복 발송 방지)."""
+        def run(conn):
+            return conn.execute("INSERT INTO push_log (key, sent_at) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
+                                (key, _stamp())).rowcount == 1
+        return self._transact(run, bump=False)
+
+    def claim_push_cooldown(self, key, seconds):
+        """마지막 선점 뒤 seconds초가 지났을 때만 True. 갱신과 비교를 한 문장으로 처리한다."""
+        moment = proverbs.now_kst()
+        threshold = (moment - timedelta(seconds=seconds)).isoformat(timespec="microseconds")
+
+        def run(conn):
+            return conn.execute(
+                "INSERT INTO push_log (key, sent_at) VALUES (?, ?) ON CONFLICT (key) DO UPDATE"
+                " SET sent_at = excluded.sent_at WHERE push_log.sent_at <= ?",
+                (key, moment.isoformat(timespec="microseconds"), threshold)).rowcount == 1
+        return self._transact(run, bump=False)
+
+    def release_push(self, key):
+        return self._transact(
+            lambda conn: conn.execute("DELETE FROM push_log WHERE key = ?", (key,)).rowcount, bump=False)
+
+    def prune_push_log(self, before):
+        stamp = before.isoformat(timespec="microseconds") if isinstance(before, datetime) else str(before)
+        return self._transact(
+            lambda conn: conn.execute("DELETE FROM push_log WHERE sent_at < ?", (stamp,)).rowcount, bump=False)
+
+    def push_due_items(self, now=None, lookback_hours=6):
+        """now - lookback < 알람 시각 <= now 인 미완료 일정. 인앱 확인(alarm_fired)과 무관하게 휴대폰에는 한 번 보낸다."""
+        moment = now or proverbs.now_kst()
+        current = moment.strftime("%Y-%m-%dT%H:%M")
+        floor = (moment - timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M")
+        # 기본 알람(마감 30분 전)은 마감일이 floor 날짜 ~ 내일 사이인 일정만 후보가 된다.
+        first_day = floor[:10]
+        last_day = (moment.date() + timedelta(days=1)).isoformat()
+        sql = (ITEM_SELECT + " WHERE i.alarm_enabled = 1 AND i.status <> 'done'"
+               " AND ((i.alarm_at IS NOT NULL AND i.alarm_at > ? AND i.alarm_at <= ?)"
+               " OR (i.alarm_at IS NULL AND i.due_date BETWEEN ? AND ?))")
+        items = self._read(lambda conn: [
+            _item_dict(r) for r in conn.execute(sql, (floor, current, first_day, last_day))])
+        return sorted((i for i in items if floor < i["effective_alarm_at"] <= current),
+                      key=lambda i: (i["effective_alarm_at"], i["id"]))

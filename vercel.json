@@ -7,6 +7,9 @@
       "includeFiles": "{app/**,data/**,static/**,server.py}"
     }
   },
+  "crons": [
+    { "path": "/api/cron/daily", "schedule": "0 22 * * *" }
+  ],
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index.py?__vercel_path=/api/$1" },
     { "source": "/healthz", "destination": "/api/index.py?__vercel_path=/healthz" },

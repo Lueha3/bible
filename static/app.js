@@ -2,6 +2,9 @@ import {
   AlarmEngine, chime, formatLeft, getVolume, kst, nextAlarm, notificationState,
   requestNotifications, setVolume, stopFlash, store, syncClock, unlockAudio,
 } from './alarm.js';
+import {
+  disablePush, enablePush, getPushConfig, isPushActive, loadPushConfig, pushPermission, pushSupport, syncPush, testPush,
+} from './push.js';
 
 // ---------- 도우미 ----------
 
@@ -662,7 +665,8 @@ function renderSheet() {
     body = `<p class="m-note">댓글과 잠언 체크인에 사용할 팀원을 선택하세요.</p>
  ${state.members.map(m => `<button class="m-choice" data-switch-member="${m.id}" aria-pressed="${m.id === state.memberId}">${avatar(m)}<span><b>${esc(m.name)}</b><small>${esc(m.role)}</small></span>${m.id === state.memberId ? icon('check') : ''}</button>`).join('')}
  <button class="m-choice" data-action="m-add-member"><i class="m-ico">${icon('plus')}</i><span><b>+ 새 팀원 추가</b></span></button>
- <button class="m-choice" data-action="m-settings" aria-haspopup="dialog"><i class="m-ico">${icon('bell')}</i><span><b>${esc(settings.alarm_time)} 알람 설정</b><small>매일 아침 잠언 알람 · ${settings.alarm_enabled ? '켜짐' : '꺼짐'}</small></span></button>`;
+ <button class="m-choice" data-action="m-settings" aria-haspopup="dialog"><i class="m-ico">${icon('bell')}</i><span><b>${esc(settings.alarm_time)} 알람 설정</b><small>매일 아침 잠언 알람 · ${settings.alarm_enabled ? '켜짐' : '꺼짐'}</small></span></button>
+ <h3>휴대폰 알림</h3><div class="m-push" id="sheetPush">${pushPanel()}</div>`;
   } else {
     title = '일정 필터';
     body = `<h3>카테고리</h3><div class="m-chipset">${Object.entries(categories).map(([id, label]) => `<button class="m-chip ${id}" data-category="${id}" aria-pressed="${state.category === id}"><i class="dot"></i>${label}</button>`).join('')}</div>
@@ -901,6 +905,58 @@ async function checkin(date, note = '') {
   return true;
 }
 
+// ---------- 휴대폰 알림(Web Push) ----------
+
+const INSTALL_HINT_KEY = 'jfp_ios_install_hint_closed';
+const IOS_INSTALL_TEXT = 'iPhone은 Safari 아래쪽 공유 버튼 → ‘홈 화면에 추가’ 후, 홈 화면의 JenfloxPlan 아이콘으로 열어야 알림을 받을 수 있어요(iOS 16.4 이상).';
+const IOS_SPLIT_TEXT = '홈 화면 앱은 Safari와 쿠키·저장소가 분리되어 있어, 처음 열 때 입장 코드와 팀원 선택을 한 번 더 해야 해요.';
+
+function pushPanel() {
+  const row = (label, hint, buttons = '') => `<div class="setrow push-row"><span>${label}<small>${hint}</small></span>${buttons ? `<span class="push-actions">${buttons}</span>` : ''}</div>`;
+  const support = pushSupport();
+  if (support === 'inapp') return row('사용할 수 없음', '카카오톡 등 앱 안의 브라우저에서는 알림을 받을 수 없어요. Safari나 Chrome으로 열어 주세요.');
+  if (support === 'ios-install') return row('홈 화면에 추가 필요', `${IOS_INSTALL_TEXT} ${IOS_SPLIT_TEXT}`);
+  if (support === 'unsupported') return row('지원하지 않음', '이 브라우저는 휴대폰 알림을 지원하지 않아요. HTTPS 주소의 최신 Safari·Chrome에서 열어 주세요.');
+  const config = getPushConfig();
+  if (!config) return row('확인 중…', '서버 설정을 불러오고 있어요.');
+  if (!config.enabled) return row('준비 중', '관리자가 아직 휴대폰 알림(VAPID 키)을 설정하지 않았어요.');
+  if (pushPermission() === 'denied') return row('차단됨', '휴대폰 설정 → 알림에서 JenfloxPlan(또는 이 사이트)을 허용한 뒤 다시 켜 주세요.');
+  if (isPushActive()) {
+    return row('켜짐', `${esc(me()?.name ?? '')} 담당 일정, 새 일정·댓글, 아침 잠언을 받아요.`,
+      '<button class="btn" data-action="push-test">테스트</button><button class="btn" data-action="push-off">끄기</button>');
+  }
+  return row('꺼짐', '켜면 앱을 닫아도 휴대폰으로 알림이 와요.', '<button class="btn primary" data-action="push-on">휴대폰 알림 켜기</button>');
+}
+
+function renderPushPanels() {
+  if ($('pushPanel')) $('pushPanel').innerHTML = pushPanel();
+  if ($('sheetPush')) $('sheetPush').innerHTML = pushPanel();
+}
+
+function pushTask(button, pending, message) {
+  if (button) button.disabled = true;
+  return pending
+    .then(() => notify(message, 4000))
+    .catch(error => notify(error.message || '휴대폰 알림을 처리하지 못했어요.', 6000))
+    .finally(() => {
+      if (button?.isConnected) button.disabled = false;
+      renderPushPanels();
+    });
+}
+
+function resyncPush() {
+  if (!state.ready) return;
+  syncPush(api, state.memberId).then(renderPushPanels);
+}
+
+/** iOS Safari 일반 탭에서만, 닫기 전까지 한 번 보여 주는 '홈 화면에 추가' 안내. */
+function showInstallHint() {
+  const box = $('installHint');
+  if (!box || pushSupport() !== 'ios-install' || store.get(INSTALL_HINT_KEY) === '1') return;
+  box.innerHTML = `<p><b>휴대폰 알림 받기</b> · ${IOS_INSTALL_TEXT}<br><small>${IOS_SPLIT_TEXT}</small></p><button class="iconbtn" type="button" data-action="install-dismiss" aria-label="안내 닫기">${icon('x')}</button>`;
+  box.hidden = false;
+}
+
 // ---------- 알람 설정 ----------
 
 function openSettings() {
@@ -924,6 +980,8 @@ function openSettings() {
  <label class="setrow"><span>소리 크기</span><input type="range" id="volume" min="0" max="1" step="0.05" value="${getVolume()}"></label>
  <label class="setrow"><span>시작일 전에도 팝업 띄우기<small>시작 전에 매일 알람을 시험합니다</small></span><input class="switch" type="checkbox" role="switch" id="beforeStart" ${engine.beforeStart ? 'checked' : ''}></label>
  <div class="setrow"><span>브라우저 알림<small>${permissionText}</small></span>${permission === 'default' ? '<button class="btn" data-action="permission">알림 허용</button>' : ''}</div>
+ <h3>휴대폰 알림</h3><p>앱을 닫아도 일정·잠언 알림을 이 기기로 받아요.</p>
+ <div id="pushPanel">${pushPanel()}</div>
  <div class="actions"><button class="btn" data-action="sound-test">${icon('bell')}소리 테스트</button><button class="btn" data-action="verse-test">${icon('sunrise')}${esc(s.alarm_time)} 잠언 알람 지금 테스트</button></div>`;
   show($('settings'));
   renderClock();
@@ -1327,9 +1385,11 @@ async function reloadDay() {
   if (state.devotional?.date !== today()) dayRetry = setTimeout(reloadDay, 15000);
 }
 
-function openTarget(target) {
+/** 알림 클릭 → 일정은 드로어, 잠언 알람만 잠언 창. 요약·테스트 알림은 앱만 앞으로 가져온다. */
+function openTarget(target = {}) {
   if (target.item) openDrawer(Number(target.item));
-  else openReading();
+  else if (target.alarm === 'verse') openReading();
+  else window.focus();
 }
 
 const engine = new AlarmEngine({
@@ -1340,6 +1400,7 @@ const engine = new AlarmEngine({
   onVerse: openReading,
   onItems: renderBanners,
   onOpen: openTarget,
+  pushActive: isPushActive,
   fetchDue: async () => (await api('/api/alarms/due', 'GET', undefined, { timeout: 8000 })).alarms,
 });
 
@@ -1560,6 +1621,14 @@ const actions = {
   'm-profile': () => openSheet('profile'),
   'm-add-member': () => { $('mobileSheet').close(); openMemberForm(); },
   'm-settings': () => { $('mobileSheet').close(); openSettings(); },
+  // enablePush는 첫 줄에서 권한을 묻는다. 그 앞에 await를 두면 iOS가 제스처를 잃어 권한 창이 뜨지 않는다.
+  'push-on': button => pushTask(button, enablePush(api, state.memberId), '휴대폰 알림을 켰어요. 테스트로 확인해 보세요.'),
+  'push-off': button => pushTask(button, disablePush(api), '이 기기의 휴대폰 알림을 껐어요.'),
+  'push-test': button => pushTask(button, testPush(api), '테스트 알림을 보냈어요. 잠시 뒤 휴대폰을 확인해 주세요.'),
+  'install-dismiss': () => {
+    store.set(INSTALL_HINT_KEY, '1');
+    $('installHint').hidden = true;
+  },
 };
 
 document.addEventListener('click', event => {
@@ -1588,6 +1657,7 @@ document.addEventListener('click', event => {
     store.set('selahplan_member_id', d.switchMember);
     $('mobileSheet').close();
     render();
+    resyncPush();
     notify(`${me()?.name ?? ''}님으로 전환했어요.`);
   } else if (d.week) {
     selectDate(addDays(state.selectedDate, 7 * Number(d.week)));
@@ -1646,6 +1716,7 @@ document.addEventListener('change', event => {
     state.memberId = Number(field.value);
     store.set('selahplan_member_id', field.value);
     render();
+    resyncPush();
   } else if (field.id === 'beforeStart') { engine.beforeStart = field.checked; renderClock(); }
   else if (d.filter) { state[d.filter] = field.value; renderView(); $('view').querySelector(`[data-filter=${d.filter}]`)?.focus(); }
   else if (d.property) saveField(field);
@@ -1713,6 +1784,7 @@ const forms = {
     store.set('selahplan_member_id', String(result.member.id));
     $('entry').close();
     render();
+    resyncPush();
     notify(`${result.member.name}님이 팀에 합류했어요.`);
   },
   async settingsForm(form, data) {
@@ -1810,7 +1882,10 @@ if ('serviceWorker' in navigator) {
   engine.start();
   const params = new URLSearchParams(location.search);
   if (params.has('item') || params.has('alarm')) {
-    openTarget({ item: params.get('item') });
+    openTarget({ item: params.get('item'), alarm: params.get('alarm') });
     history.replaceState(null, '', '/');
   }
+  // 4) 휴대폰 알림: 공개키를 미리 받아 두고(클릭 뒤 바로 권한 요청), 이 기기 구독을 현재 팀원과 맞춘다.
+  loadPushConfig(api).catch(() => {}).finally(() => resyncPush());
+  showInstallHint();
 }());

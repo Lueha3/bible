@@ -127,7 +127,7 @@ export async function requestNotifications() {
 
 async function notifyOS(title, body, target, onClick) {
   if (notificationState() !== 'granted') return;
-  const options = { body, tag: target.item ? `item-${target.item}` : 'verse', icon: '/icon.svg', data: target };
+  const options = { body, tag: target.item ? `item-${target.item}` : 'verse', icon: '/icon-192.png', data: target };
   try {
     const registration = await navigator.serviceWorker?.getRegistration();
     if (registration?.active) {
@@ -171,6 +171,8 @@ export class AlarmEngine {
    * getState(): { settings, devotional, items, memberId }
    * onTick(), onDayChange(), onVerse({ mode, blocked }), onItems(items), onOpen(target)
    * fetchDue(): Promise<item[]>
+   * pushActive(): boolean — 휴대폰 알림(Web Push)이 켜져 있으면 같은 알람을 서버 푸시가 OS 알림으로 보내므로
+   *   이 탭은 로컬 OS 알림을 만들지 않는다(인앱 팝업·소리·배너는 그대로).
    */
   constructor(handlers) {
     this.h = handlers;
@@ -186,6 +188,12 @@ export class AlarmEngine {
     this.duePolling = false;
     this.dueFailures = 0;
     this.lastDue = 0;
+  }
+
+  /** 서버 푸시가 같은 알람을 보내는 중이면 로컬 OS 알림은 생략한다. */
+  notify(title, body, target) {
+    if (this.h.pushActive?.()) return;
+    notifyOS(title, body, target, this.h.onOpen);
   }
 
   start() {
@@ -254,7 +262,7 @@ export class AlarmEngine {
     this.h.onVerse({ mode, blocked: false });
     flashTitle(`${settings.alarm_time} 오늘의 잠언`);
     const { reading } = devotional;
-    notifyOS(`${settings.alarm_time} 오늘의 잠언 · ${reading.reference}`, reading.verse, { alarm: 'verse' }, this.h.onOpen);
+    this.notify(`${settings.alarm_time} 오늘의 잠언 · ${reading.reference}`, reading.verse, { alarm: 'verse' });
     if (settings.sound_enabled && !(await chime(2))) this.h.onVerse({ mode, blocked: true });
   }
 
@@ -337,8 +345,8 @@ export class AlarmEngine {
     store.set(RUNG_KEY, JSON.stringify([...rung, ...fresh.map(mark)].slice(-200)));
     if (document.hidden) flashTitle(`일정 알람 ${fresh.length}건`);
     for (const item of fresh) {
-      notifyOS(`일정 알람 · ${item.title}`, `${item.project} · 마감 ${item.due_date.slice(5).replace('-', '.')} ${item.due_time}`,
-        { item: item.id }, this.h.onOpen);
+      this.notify(`일정 알람 · ${item.title}`, `${item.project} · 마감 ${item.due_date.slice(5).replace('-', '.')} ${item.due_time}`,
+        { item: item.id });
     }
     if (this.h.getState().settings?.sound_enabled) await chime();
   }

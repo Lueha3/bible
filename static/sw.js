@@ -1,9 +1,9 @@
 'use strict';
 // 화면 파일은 캐시에서 즉시 응답하고, 페이지를 열 때마다 백그라운드에서 전체를 새로 받아
 // 모두 성공했을 때만 한꺼번에 교체한다. API는 절대 캐시하지 않는다.
-const CACHE = 'jenfloxplan-v6';
+const CACHE = 'jenfloxplan-v7';
 const KEEP_PREFIX = 'jenfloxplan-snapshot-'; // app.js의 bootstrap 스냅샷 캐시
-const SHELL = ['/', '/styles.css', '/app.js', '/alarm.js', '/manifest.json', '/icon.svg'];
+const SHELL = ['/', '/styles.css', '/app.js', '/alarm.js', '/push.js', '/manifest.json', '/icon.svg'];
 const REFRESH_GAP = 30000;
 
 self.addEventListener('install', event => {
@@ -60,6 +60,32 @@ self.addEventListener('fetch', event => {
   })());
 });
 
+// ---------- 휴대폰 알림(Web Push) ----------
+
+self.addEventListener('push', event => {
+  let message = {};
+  try { message = event.data ? event.data.json() : {}; } catch {
+    message = { body: event.data ? event.data.text() : '' };
+  }
+  const title = message.title || 'JenfloxPlan';
+  const data = message.data && typeof message.data === 'object' ? message.data : {};
+  // iOS·Chrome은 푸시마다 알림을 반드시 보여 줘야 한다(조용한 푸시는 구독이 해지될 수 있다).
+  event.waitUntil(self.registration.showNotification(title, {
+    body: message.body || '',
+    tag: message.tag || 'jenfloxplan',
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    data,
+  }));
+});
+
+/** 알림 데이터 → 열 주소. 일정은 드로어, 잠언 알람만 잠언 창, 요약·테스트는 앱만 연다. */
+function targetUrl(target) {
+  if (target.item) return `/?item=${encodeURIComponent(target.item)}`;
+  if (target.alarm === 'verse') return '/?alarm=verse';
+  return '/';
+}
+
 self.addEventListener('notificationclick', event => {
   event.notification.close();
   const target = event.notification.data || {};
@@ -69,7 +95,58 @@ self.addEventListener('notificationclick', event => {
       await windows[0].focus();
       windows[0].postMessage({ type: 'notification-click', target });
     } else {
-      await self.clients.openWindow(target.item ? `/?item=${target.item}` : '/?alarm=verse');
+      await self.clients.openWindow(targetUrl(target));
     }
+  })());
+});
+
+const b64url = buffer => buffer
+  ? btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  : '';
+
+function urlKey(base64) {
+  const padded = (base64 + '='.repeat((4 - (base64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
+}
+
+/** push.js가 저장한 현재 팀원 id(스냅샷 캐시 접두사라 버전 교체 때도 지워지지 않는다). */
+async function savedMember() {
+  try {
+    const cached = await (await caches.open(`${KEEP_PREFIX}push`)).match('/__push__/member');
+    const id = cached ? Number(await cached.text()) : 0;
+    return Number.isInteger(id) && id > 0 ? id : null;
+  } catch { return null; }
+}
+
+// 브라우저가 구독을 바꾸면 같은 출처 쿠키로 다시 등록한다. 실패하면 다음 실행 때 syncPush가 복구한다.
+self.addEventListener('pushsubscriptionchange', event => {
+  event.waitUntil((async () => {
+    try {
+      let subscription = event.newSubscription;
+      if (!subscription) {
+        const config = await (await fetch('/api/push/config', { credentials: 'same-origin', cache: 'no-store' })).json();
+        if (!config.enabled || !config.public_key) return;
+        subscription = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true, applicationServerKey: urlKey(config.public_key),
+        });
+      }
+      const json = subscription.toJSON ? subscription.toJSON() : {};
+      const keys = json.keys || { p256dh: b64url(subscription.getKey('p256dh')), auth: b64url(subscription.getKey('auth')) };
+      const body = { endpoint: subscription.endpoint, keys };
+      const memberId = await savedMember();
+      if (memberId) body.member_id = memberId;
+      await fetch('/api/push/subscribe', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (event.oldSubscription && event.oldSubscription.endpoint !== subscription.endpoint) {
+        await fetch('/api/push/unsubscribe', {
+          method: 'POST', credentials: 'same-origin', cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint: event.oldSubscription.endpoint }),
+        });
+      }
+    } catch { /* 다음 부팅의 syncPush가 다시 등록한다 */ }
   })());
 });

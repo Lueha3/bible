@@ -65,6 +65,48 @@ python3 server.py
 - 화면·정적 파일(`/`, `/app.js` 등), `/robots.txt`, `/healthz`는 코드 없이 열리고, `/api/*`와 `/api/events`만 보호됩니다. 사이트는 `noindex`·`robots.txt`로 검색 노출도 막습니다.
 - **롤아웃 순서**: ① 팀원에게 코드를 먼저 안내 → ② 환경변수 설정 후 재배포 → ③ 각 팀원이 새로고침해 코드 입력. 보호 모드가 켜지면 앱은 기기에 저장해 두던 일정 스냅샷(빠른 첫 화면용 캐시)을 지우고 더 이상 저장하지 않습니다. 이미 받아 둔 서비스 워커 화면 파일에는 일정 데이터가 들어 있지 않습니다.
 
+## 휴대폰 알림 (iPhone·Android Web Push, 선택)
+
+앱을 닫아도 휴대폰으로 **아침 잠언**, **오늘의 일정 요약**, **새 일정·댓글**, (선택) **일정 알람**을 받습니다.
+
+### 1. VAPID 키 만들기 (한 번만)
+
+```bash
+npx web-push generate-vapid-keys        # Public Key / Private Key 두 줄이 나옵니다
+# 또는 Python: pip install py-vapid && vapid --gen && vapid --applicationServerKey
+```
+
+### 2. Vercel 환경변수 (Settings → Environment Variables)
+
+| 이름 | 값 |
+| --- | --- |
+| `VAPID_PUBLIC_KEY` | 위에서 만든 Public Key (base64url) |
+| `VAPID_PRIVATE_KEY` | 위에서 만든 Private Key (base64url, **절대 공개 금지**) |
+| `VAPID_SUBJECT` | 연락처, 기본값 `mailto:admin@jenflox-plan.vercel.app` |
+| `CRON_SECRET` | 16자 이상 무작위 문자열. Vercel Cron이 `Authorization: Bearer <CRON_SECRET>`으로 호출합니다 |
+
+두 VAPID 키가 모두 있어야 켜집니다. 없으면 설정 화면에 '준비 중'으로 표시되고 서버는 아무것도 보내지 않습니다. 키를 바꾸면 기존 구독은 다음 실행 때 새 키로 자동 재등록됩니다. 발송에는 `requirements.txt`의 `pywebpush`를 씁니다(로컬 실행·테스트에는 필요 없음).
+
+### 3. 크론
+
+- **Vercel Hobby 일일 크론**: `vercel.json`의 `0 22 * * *`(UTC) = 매일 **07:00 KST**에 `/api/cron/daily`가 실행되어 잠언(알람 시각이 지났을 때만)과 팀원별 일정 요약을 보내고 14일 지난 발송 기록을 정리합니다. Hobby 크론은 지정한 시(hour) 안의 아무 때나 실행될 수 있습니다.
+- **선택: 외부 5분 크론** — 정확한 일정 알람과, 07:00보다 늦은 잠언 알람 시각까지 챙기려면 cron-job.org 같은 외부 서비스에서 5분마다 아래를 호출하세요.
+
+  ```bash
+  curl -H "Authorization: Bearer $CRON_SECRET" https://<배포 주소>/api/cron/due
+  ```
+
+  알람 시각이 된 일정을 담당자(커트라인·미배정은 전원)에게 보내고, 아직 못 보낸 오늘 잠언·요약도 보강합니다. 같은 알림은 DB 선점(`push_log`)으로 한 번만 보내집니다.
+- `CRON_SECRET`이 없으면 크론 API는 503, 토큰이 틀리면 401을 돌려줍니다. 크론 API는 팀 입장 코드와 무관하게 이 토큰으로만 인증합니다.
+
+### 4. 팀원 휴대폰에서 켜기
+
+- **iPhone (iOS 16.4+)**: Safari로 접속 → 공유 버튼 → **홈 화면에 추가** → 홈 화면의 JenfloxPlan 아이콘으로 열기 → 팀원 선택 → 알람 설정(모바일은 프로필 시트)의 **휴대폰 알림 켜기** → 허용 → **테스트**.
+  - 홈 화면 앱은 Safari와 쿠키·저장소가 분리되어 입장 코드와 팀원 선택을 한 번 더 해야 합니다.
+  - 카카오톡 등 앱 내 브라우저에서는 쓸 수 없습니다.
+- **Android Chrome**: 그대로 **휴대폰 알림 켜기**를 누르면 됩니다(홈 화면 추가 권장).
+- 팀원을 바꾸면 이 기기 구독이 새 팀원에게 자동으로 연결됩니다. 휴대폰 알림이 켜진 기기에서는 같은 알람의 브라우저 OS 알림을 중복으로 만들지 않습니다(앱 안 팝업·소리는 그대로).
+
 ## 팀과 함께 쓰기 (같은 네트워크)
 
 ```bash
@@ -134,9 +176,12 @@ server.py                 HTTP 서버, REST API, SSE, 정적 파일
 app/db.py                 SQLite 스키마, 예시 데이터, 입력 검증, CRUD
 app/proverbs.py           날짜 → 잠언 장 계산 (KST)
 app/sse.py                실시간 이벤트 브로커
+app/push.py               휴대폰 알림(Web Push) 발송·크론
 static/app.js             화면과 편집
 static/alarm.js           시계, 알람, 스누즈, 차임벨
-static/sw.js              오프라인 캐시, 알림 클릭
+static/push.js            휴대폰 알림 구독(켜기·끄기·테스트·동기화)
+static/sw.js              오프라인 캐시, 푸시 표시, 알림 클릭
+scripts/make_icons.py     홈 화면 아이콘 PNG 생성(표준 라이브러리만)
 scripts/proverbs_alarm.py macOS·웹훅 알림
 data/proverbs_31.json     잠언 31일 본문
 ```

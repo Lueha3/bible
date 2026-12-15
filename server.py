@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
-from app import proverbs
+from app import proverbs, push
 from app.db import EPHEMERAL_WARNING, ConflictError, Database, NotFoundError, ValidationError, _date
 from app.sse import Broker, format_event
 
@@ -29,7 +29,13 @@ CONTENT_TYPES = {
     ".json": "application/manifest+json; charset=utf-8",
     ".svg": "image/svg+xml",
     ".txt": "text/plain; charset=utf-8",
+    ".png": "image/png",
 }
+# 아이콘 PNG는 바뀔 일이 드물어 브라우저가 하루 동안 다시 묻지 않게 한다(나머지는 매번 재검증).
+LONG_CACHE_SUFFIXES = {".png": "public, max-age=86400"}
+PUSH_BUDGET = 0.8
+PUSH_TEST_BUDGET = 3.0
+PUSH_TEST_COOLDOWN = 10
 STATIC_CDN_CACHE = "public, s-maxage=86400, stale-while-revalidate=604800"
 CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -169,9 +175,22 @@ def api_list_items(ctx):
     return 200, {"items": ctx.db.list_items(**{k: ctx.query.get(k) for k in keys})}
 
 
+def notify_phones(db, message, exclude_member_id=None):
+    """다른 팀원 휴대폰에 즉시 알린다. 실패해도 API 응답에는 영향을 주지 않는다(최대 PUSH_BUDGET초)."""
+    if not push.enabled():
+        return None
+    try:
+        subs = db.list_push_subscriptions(exclude_member_id=exclude_member_id)
+        return push.fanout(db, subs, message, budget=PUSH_BUDGET)
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
 def api_create_item(ctx):
     item = ctx.db.create_item(ctx.body)
     ctx.publish("item_created", {"item": item})
+    notify_phones(ctx.db, push.item_created_message(item), exclude_member_id=item.get("created_by"))
     return 201, {"item": item}
 
 
@@ -198,6 +217,13 @@ def api_list_comments(ctx, item_id):
 def api_create_comment(ctx, item_id):
     comment = ctx.db.create_comment(item_id, ctx.body)
     ctx.publish("comment_created", {"item_id": item_id, "comment": comment})
+    if push.enabled():
+        try:
+            item = ctx.db.get_item(item_id)
+        except NotFoundError:
+            item = None
+        if item:
+            notify_phones(ctx.db, push.comment_message(item, comment), exclude_member_id=comment.get("member_id"))
     return 201, {"comment": comment}
 
 
@@ -237,6 +263,58 @@ def api_ack_alarm(ctx, item_id):
     return 200, {"item": item}
 
 
+def _require_push():
+    if not push.enabled():
+        raise HTTPError(503, "휴대폰 알림이 아직 설정되지 않았습니다. 관리자에게 VAPID 키 설정을 요청해 주세요.")
+
+
+def _endpoint_of(body):
+    endpoint = body.get("endpoint")
+    if not isinstance(endpoint, str) or not endpoint or len(endpoint) > 1000:
+        raise ValidationError("알림 구독 주소가 올바르지 않습니다.")
+    return endpoint
+
+
+def api_push_config(ctx):
+    on = push.enabled()
+    return 200, {"enabled": on, "public_key": push.public_key() if on else ""}
+
+
+def api_push_subscribe(ctx):
+    _require_push()
+    data = dict(ctx.body)
+    data["user_agent"] = ctx.headers.get("User-Agent") or ""
+    ctx.db.upsert_push_subscription(data)
+    return 201, {"subscribed": True}
+
+
+def api_push_unsubscribe(ctx):
+    ctx.db.delete_push_subscriptions([_endpoint_of(ctx.body)])
+    return 200, {"subscribed": False}
+
+
+def api_push_test(ctx):
+    _require_push()
+    endpoint = _endpoint_of(ctx.body)
+    sub = ctx.db.get_push_subscription(endpoint)
+    if not sub:
+        raise HTTPError(404, "이 기기는 휴대폰 알림에 등록되어 있지 않습니다.")
+    if not ctx.db.claim_push_cooldown(push.cooldown_key(endpoint), PUSH_TEST_COOLDOWN):
+        raise HTTPError(429, "테스트 알림은 %d초에 한 번만 보낼 수 있어요." % PUSH_TEST_COOLDOWN)
+    result = push.fanout(ctx.db, [sub], push.TEST_MESSAGE, budget=PUSH_TEST_BUDGET, ttl=60, urgency="high")
+    if result["gone"]:
+        raise HTTPError(410, "알림 구독이 만료되어 삭제했어요. 휴대폰 알림을 다시 켜 주세요.")
+    if not result["sent"]:
+        raise HTTPError(502, "푸시 서버에 알림을 전달하지 못했어요. 잠시 뒤 다시 시도해 주세요.")
+    return 200, {"sent": True}
+
+
+CRON_ROUTES = {
+    "/api/cron/daily": push.run_daily,
+    "/api/cron/due": push.run_due,
+}
+
+
 _ID = r"([0-9]{1,15})"
 ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in (
     ("GET", r"/api/bootstrap", api_bootstrap),
@@ -256,15 +334,20 @@ ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in
     ("POST", r"/api/devotional/checkin", api_checkin),
     ("GET", r"/api/alarms/due", api_due_alarms),
     ("POST", r"/api/alarms/" + _ID + "/ack", api_ack_alarm),
+    ("GET", r"/api/push/config", api_push_config),
+    ("POST", r"/api/push/subscribe", api_push_subscribe),
+    ("POST", r"/api/push/unsubscribe", api_push_unsubscribe),
+    ("POST", r"/api/push/test", api_push_test),
 )]
 
 
 class Context:
-    def __init__(self, db, broker, query, body):
+    def __init__(self, db, broker, query, body, headers=None):
         self.db = db
         self.publish = broker.publish
         self.query = query
         self.body = body
+        self.headers = headers if headers is not None else {}
 
 
 # ---------- HTTP ----------
@@ -366,6 +449,9 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/events" and self.command == "GET":
                 self._require_access()
                 self._serve_events()
+            elif url.path.startswith("/api/cron/"):
+                # Vercel Cron·외부 크론 전용: 팀 입장 코드 대신 CRON_SECRET Bearer 토큰으로만 인증한다.
+                self._serve_cron(url)
             elif url.path == "/api" or url.path.startswith("/api/"):
                 self._require_access()
                 self._serve_api(url, raw)
@@ -482,7 +568,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise HTTPError(400, "JSON 객체를 보내 주세요.")
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
             db = self._get_db()
-            context = Context(db, self._get_broker(), query, body)
+            context = Context(db, self._get_broker(), query, body, self.headers)
             if method != "GET":
                 db.clear_last_write_rev()
             status, payload = handler(context, *map(int, match.groups()))
@@ -497,12 +583,26 @@ class Handler(BaseHTTPRequestHandler):
             raise HTTPError(405, "지원하지 않는 요청 방식입니다.")
         raise HTTPError(404, "API를 찾을 수 없습니다.")
 
+    def _serve_cron(self, url):
+        secret = (os.environ.get("CRON_SECRET") or "").strip()
+        if not secret:
+            raise HTTPError(503, "CRON_SECRET이 설정되지 않았습니다.")
+        given = (self.headers.get("Authorization") or "").strip()
+        if not _same(given, "Bearer " + secret):
+            raise HTTPError(401, "크론 인증에 실패했습니다.")
+        job = CRON_ROUTES.get(url.path)
+        if job is None:
+            raise HTTPError(404, "API를 찾을 수 없습니다.")
+        if self.command not in ("GET", "POST"):
+            raise HTTPError(405, "지원하지 않는 요청 방식입니다.")
+        self._send_json(200, {"ok": True, **job(self._get_db())})
+
     def _serve_static(self, url_path):
         path = resolve_static(url_path)
         if not path:
             raise HTTPError(404, "파일을 찾을 수 없습니다.")
         headers = {
-            "Cache-Control": "no-cache",
+            "Cache-Control": LONG_CACHE_SUFFIXES.get(path.suffix, "no-cache"),
             "Content-Security-Policy": CSP,
             "Referrer-Policy": "same-origin",
         }
