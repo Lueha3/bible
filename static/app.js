@@ -79,6 +79,11 @@ const isMobile = () => mobileQuery.matches;
 const PAGE = 50;
 const deletedIds = new Set();
 const commentCache = new Map();
+// 잠언 장 전문: 오늘 장은 state.devotional.reading.verses를 바로 쓰고, 다른 장만 처음 열 때 한 번 받아 둔다.
+const chapterCache = new Map(); // 장 번호 → 절 문자열 배열
+const chapterLoads = new Map(); // 장 번호 → 진행 중인 요청
+const chapterFailed = new Set(); // 불러오지 못한 장(다시 불러오기 버튼을 보인다)
+let chapterEpoch = 0; // 입장 코드가 바뀌면 진행 중이던 응답을 버린다
 const seenComments = new Set();
 // 서버 확정본과, 응답을 기다리는 로컬 변경(오버레이)을 분리한다.
 const confirmedItems = new Map();
@@ -788,10 +793,11 @@ function renderSidebar() {
 
 function renderHero() {
   const d = state.devotional;
-  $('heroMeta').textContent = d.reading.reference;
+  $('heroMeta').textContent = `잠언 ${d.reading.chapter}장`;
   $('startBadge').hidden = d.status === 'active';
   $('startBadge').textContent = d.message;
   $('heroVerse').textContent = d.reading.verse;
+  $('previewLabel').textContent = `${state.settings?.alarm_time ?? ''} 미리보기 · 잠언 ${d.reading.chapter}장 전체 읽기`;
   $('heroPrompt').textContent = d.reading.team_prompt;
   $('checkStack').innerHTML = d.checkins.slice(0, 4).map(avatar).join('');
   $('checkCount').textContent = `${d.checkins.length}/${state.members.length}명`;
@@ -805,7 +811,7 @@ function renderAlarmPill() {
   if (!settings) return;
   $('alarmPill').dataset.on = settings.alarm_enabled;
   $('alarmLabel').textContent = settings.alarm_time;
-  $('previewLabel').textContent = `${settings.alarm_time} 미리보기`;
+  $('previewLabel').textContent = `${settings.alarm_time} 미리보기${state.devotional ? ` · 잠언 ${state.devotional.reading.chapter}장 전체 읽기` : ''}`;
   renderClock();
 }
 
@@ -943,7 +949,7 @@ function renderMobileChrome() {
   $('mobileRitual').hidden = done || !['calendar', 'board'].includes(state.view);
   $('ritualRef').textContent = d.status === 'upcoming' ? '시작 예정' : `잠언 ${d.reading.chapter}장`;
   $('ritualText').textContent = d.status === 'upcoming' ? d.message : `${d.reading.theme} · ${d.reading.verse}`;
-  $('mobileRitual').querySelector('.m-ritual-open').setAttribute('aria-label', `오늘의 잠언 ${d.reading.reference} 크게 보기`);
+  $('mobileRitual').querySelector('.m-ritual-open').setAttribute('aria-label', `오늘의 잠언 ${d.reading.chapter}장 전체 읽기`);
   $('readingNotice').hidden = done;
   $('readingNotice').setAttribute('aria-label', done ? '' : '오늘 잠언 체크인 전');
   for (const tab of $('mobileTabbar').querySelectorAll('[data-view]')) {
@@ -1043,18 +1049,23 @@ function mobileReadingsView() {
   const r = d.reading;
   const done = checkedToday();
   const mine = calendar.days.filter(day => checkedBy(day.checkins, state.memberId)).length;
+  const count = verseCount(r.chapter);
   const chapter = day => {
     const checked = checkedBy(day.checkins, state.memberId);
     const label = `잠언 ${day.day_number}장 · ${day.theme} · ${checked ? '확인 완료' : { today: '오늘', past: '지난 말씀', upcoming: '예정' }[day.state]}`;
     return `<button class="${checked ? 'checked' : ''} ${day.state}" data-day="${day.day_number}" aria-label="${esc(label)}" ${day.state === 'today' ? 'aria-current="date"' : ''}>${day.day_number}</button>`;
   };
+  if (!chapterVerses(r.chapter)) ensureChapter(r.chapter);
   return `<section class="m-content m-readings"><div class="m-head"><h1 id="viewTitle">잠언 31일</h1><button class="m-alarm" data-action="settings" aria-haspopup="dialog" data-on="${settings.alarm_enabled}">${icon('bell')}${esc(settings.alarm_time)} 알람 설정</button></div>
  <p class="m-sub">${dots(calendar.start_date)} – ${dots(calendar.end_date)}${calendar.cycle > 1 ? ` · ${calendar.cycle}회차` : ''} · 매일 아침 ${esc(settings.alarm_time)}</p>
  <div class="m-reading"><div class="m-reading-meta"><b>${d.status === 'active' ? '오늘 · ' : ''}${dayLabel(d.status === 'upcoming' ? d.start_date : d.date)}</b><small>${esc(d.message)}</small></div>
- <h2>${esc(r.theme)}</h2><p class="m-verse">${esc(r.verse)}</p><small>${esc(r.reference)}</small><aside>${esc(r.team_prompt)}</aside>
+ <div class="m-reading-title"><h2>잠언 ${r.chapter}장 <span>· ${esc(r.theme)}</span></h2>${count ? `<span class="verse-count">총 ${count}절</span>` : ''}</div>
+ <div class="chapter-reader m-chapter-reader" data-chapter-reader="${r.chapter}" tabindex="0" role="region" aria-label="잠언 ${r.chapter}장 본문">${chapterBody(r, r.chapter)}</div>
+ <button class="m-fullread" data-action="preview" aria-haspopup="dialog">${icon('sunrise')}전체 화면으로 읽기</button>
+ <aside>${esc(r.team_prompt)}</aside>
  <div class="m-team"><b>팀 체크인 ${d.checkins.length}/${state.members.length}</b><span class="stack">${d.checkins.slice(0, 6).map(avatar).join('')}</span></div>
  <button class="m-primary" data-action="m-amen" ${done ? 'disabled' : ''}>${icon('check')}${done ? '아멘 · 체크인 완료' : '아멘'}</button>
- <button class="m-ghost" data-action="preview" aria-haspopup="dialog">말씀 크게 보기 · 한 줄 묵상</button></div>
+ <button class="m-ghost" data-action="preview" aria-haspopup="dialog">한 줄 묵상 남기기</button></div>
  <h3>장별로 읽기<small>${esc(me()?.name ?? '')}님 ${mine}일 확인</small></h3><div class="m-chapters">${calendar.days.map(chapter).join('')}</div></section>`;
 }
 
@@ -1246,7 +1257,7 @@ function readingsView() {
     if (checkedBy(d.checkins, state.memberId)) return d.state === 'today' ? '오늘 · 확인 완료' : '확인 완료';
     return { today: '오늘', past: '지난 말씀', upcoming: '예정' }[d.state];
   };
-  return `${viewHead('잠언 읽기 달력', `<span class="meta">${dots(calendar.start_date)} – ${dots(calendar.end_date)}${calendar.cycle > 1 ? ` · ${calendar.cycle}회차` : ''}</span>`)}${journey}<div class="days">${calendar.days.map(d => `<button class="day-card ${d.state === 'today' ? 'current' : ''} ${checkedBy(d.checkins, state.memberId) ? 'checked' : ''}" data-day="${d.day_number}"><small>Day ${pad(d.day_number)} · ${shortDate(d.date)} (${d.weekday})</small><strong>${esc(d.reference)}</strong><span>${esc(d.theme)}</span>${d.checkin_count ? `<span class="team">팀원 ${d.checkin_count}명 체크인</span>` : ''}<small>${status(d)}</small></button>`).join('')}</div>`;
+  return `${viewHead('잠언 읽기 달력', `<span class="meta">${dots(calendar.start_date)} – ${dots(calendar.end_date)}${calendar.cycle > 1 ? ` · ${calendar.cycle}회차` : ''}</span>`)}${journey}<div class="days">${calendar.days.map(d => `<button class="day-card ${d.state === 'today' ? 'current' : ''} ${checkedBy(d.checkins, state.memberId) ? 'checked' : ''}" data-day="${d.day_number}" aria-label="${esc(`잠언 ${d.chapter}장 · ${d.theme} · ${d.verse_count ? `${d.verse_count}절 · ` : ''}${status(d)}`)}"><small>Day ${pad(d.day_number)} · ${shortDate(d.date)} (${d.weekday})</small><strong>잠언 ${d.chapter}장${d.verse_count ? `<em> · ${d.verse_count}절</em>` : ''}</strong><span class="theme">${esc(d.theme)}</span>${d.checkin_count ? `<span class="team">팀원 ${d.checkin_count}명 체크인</span>` : ''}<small>${status(d)}</small></button>`).join('')}</div>`;
 }
 
 // ---------- 대화상자 · 안내 ----------
@@ -1378,25 +1389,104 @@ function openReading({ mode = 'open', day = null, blocked = false } = {}) {
   const number = isToday ? d.day_number : entry.day_number;
   const preview = !isToday && entry.state === 'upcoming';
   const target = isToday ? d.date : entry.date;
+  const chapter = reading.chapter;
   const time = state.settings.alarm_time;
   const shownDate = isToday && d.status === 'upcoming' ? d.start_date : target;
-  const title = isToday ? (mode === 'missed' ? `오늘 아침 ${time} 말씀이 도착했어요` : `${time} 아침 잠언`) : entry.theme;
-  // 이미 열려 있는 팝업을 다시 그릴 때 쓰던 메모를 보존한다.
-  const note = $('alarm').open && state.reading?.date === target ? $('readingNote')?.value ?? '' : '';
-  state.reading = { date: target, preview };
-  $('alarm').innerHTML = `${closeButton()}<div class="alarm-icon">${icon('sunrise')}</div>
+  const kicker = isToday ? (mode === 'missed' ? `오늘 아침 ${time} 말씀이 도착했어요` : `${time} 아침 잠언`)
+    : (preview ? '예정된 말씀 · 미리 읽기' : '지난 말씀 다시 읽기');
+  const count = verseCount(chapter);
+  // 이미 열려 있는 팝업을 다시 그릴 때 쓰던 메모와 읽던 위치를 보존한다.
+  const same = $('alarm').open && state.reading?.date === target;
+  const note = same ? $('readingNote')?.value ?? '' : '';
+  const scrollTop = same ? $('alarm').querySelector('.reading-scroll')?.scrollTop ?? 0 : 0;
+  state.reading = { date: target, preview, chapter, source: reading };
+  $('alarm').innerHTML = `${closeButton()}<header class="reading-head"><div class="reading-kicker">${icon('sunrise')}<span>${esc(kicker)}</span></div>
  ${isToday && d.status !== 'active' ? `<span class="startbadge">${esc(d.message)}</span>` : ''}
- <div class="hero-meta">Day ${pad(number)} / ${d.total_days} · ${dots(shownDate)}${isToday ? ` · ${dots(d.cycle_start_date)} 시작 · ${d.cycle}회차` : ''}</div><h2 id="alarmTitle">${esc(title)}</h2>
- <div class="hero-kicker" style="justify-content:center;margin-top:8px">${esc(reading.reference)}</div><blockquote class="verse">${esc(reading.verse)}</blockquote><p class="prompt">${esc(reading.team_prompt)}</p>
- ${blocked ? `<button class="btn soundon" data-action="sound-on" style="margin-inline:auto">${icon('bell')}소리 켜기</button>` : ''}
+ <h2 id="alarmTitle">잠언 ${chapter}장 <span>· ${esc(reading.theme)}</span></h2>
+ <div class="hero-meta reading-meta">${count ? `<span class="verse-count">총 ${count}절</span>` : ''}<span>Day ${pad(number)} / ${d.total_days} · ${dots(shownDate)}${isToday ? ` · ${d.cycle}회차` : ''}</span></div></header>
+ <div class="reading-scroll chapter-reader" tabindex="0" role="region" aria-label="잠언 ${chapter}장 본문">
+ <div data-chapter-reader="${chapter}">${chapterBody(reading, chapter)}</div>
+ <div class="reading-people" id="readingPeople"></div></div>
+ <footer class="reading-foot"><p class="prompt">${esc(reading.team_prompt)}</p>
+ ${blocked ? `<button class="btn soundon" data-action="sound-on">${icon('bell')}소리 켜기</button>` : ''}
  ${preview ? '' : '<input class="input" id="readingNote" maxlength="300" aria-label="한 줄 묵상" placeholder="한 줄 묵상 남기기 (선택)">'}
  <div class="actions">${preview ? '<button class="btn" data-close>달력으로 돌아가기</button>'
-    : `${isToday ? '<button class="btn" data-snooze="5">5분 뒤 다시 알림</button><button class="btn" data-snooze="10">10분 뒤</button>' : ''}<button class="btn primary" data-action="amen">${icon('check')}아멘, 확인했어요</button>`}</div>
- <div class="reading-people" id="readingPeople"></div>`;
+    : `${isToday ? '<button class="btn" data-snooze="5">5분 뒤 다시 알림</button><button class="btn" data-snooze="10">10분 뒤</button>' : ''}<button class="btn primary" data-action="amen">${icon('check')}아멘, 확인했어요</button>`}</div></footer>`;
   if (note) $('readingNote').value = note;
   renderReadingPeople();
   show($('alarm'));
-  if (!preview) $('alarm').querySelector('[data-action=amen]').focus();
+  if (!$('alarm').open) return;
+  const scroller = $('alarm').querySelector('.reading-scroll');
+  if (scroller) scroller.scrollTop = scrollTop;
+  if (!chapterVerses(chapter)) ensureChapter(chapter);
+  // 첫 포커스는 본문 영역: 아멘 버튼으로 바로 가면 모바일 키보드·스크롤이 하단으로 튄다.
+  if (!same) (scroller || $('alarm').querySelector('[data-action=amen]'))?.focus({ preventScroll: true });
+}
+
+// ---------- 잠언 장 전문 리더 ----------
+
+/** 장의 절 배열. 오늘 장은 부트스트랩에 들어 있고, 다른 장은 받아 둔 캐시에서 꺼낸다. 없으면 null. */
+function chapterVerses(chapter) {
+  const r = state.devotional?.reading;
+  if (r && r.chapter === chapter && Array.isArray(r.verses) && r.verses.length) return r.verses;
+  return chapterCache.get(chapter) ?? null;
+}
+
+/** 전문이 없어도 달력의 verse_count로 '총 M절'을 바로 보인다. */
+function verseCount(chapter) {
+  return chapterVerses(chapter)?.length
+    || (state.devotional?.reading?.chapter === chapter ? state.devotional.verse_count : 0)
+    || state.calendar?.days.find(day => day.chapter === chapter)?.verse_count || 0;
+}
+
+/** '잠언 3:5-6' → {5, 6}. 대표 구절을 본문 속에서 은은하게 강조한다. */
+function keyVerses(reference) {
+  const match = /:(\d+)(?:-(\d+))?/.exec(reference || '');
+  const keys = new Set();
+  if (!match) return keys;
+  for (let n = Number(match[1]); n <= Number(match[2] || match[1]); n += 1) keys.add(n);
+  return keys;
+}
+
+/** 리더 본문: 전문이 있으면 절 번호가 붙은 목록, 받는 중이면 대표 구절 + 안내, 실패하면 다시 불러오기. */
+function chapterBody(reading, chapter) {
+  const verses = chapterVerses(chapter);
+  if (verses) {
+    const keys = keyVerses(reading.reference);
+    return `<ol class="chapter-verses">${verses.map((text, i) => `<li${keys.has(i + 1) ? ' class="key"' : ''}><span class="vn">${i + 1}</span><span class="vt">${esc(text)}</span></li>`).join('')}</ol>`;
+  }
+  const failed = chapterFailed.has(chapter);
+  return `<div class="chapter-pending"><blockquote class="verse">${esc(reading.verse)}<cite>${esc(reading.reference)}</cite></blockquote>
+ <p role="status">${failed ? `잠언 ${chapter}장 전문을 불러오지 못했어요. 연결을 확인하고 다시 시도해 주세요.` : `잠언 ${chapter}장 전문을 불러오는 중…`}</p>
+ ${failed ? `<button class="btn" data-action="chapter-retry" data-chapter-num="${chapter}">다시 불러오기</button>` : ''}</div>`;
+}
+
+/** 오늘이 아닌 장을 한 번만 받아 캐시하고, 열려 있는 리더를 전문으로 바꾼다. */
+function ensureChapter(chapter) {
+  if (chapterVerses(chapter) || chapterLoads.has(chapter) || chapterFailed.has(chapter)) return chapterLoads.get(chapter);
+  const epoch = chapterEpoch;
+  const task = api(`/api/devotional/chapter/${chapter}`, 'GET', undefined, { timeout: 15000 })
+    .then(data => {
+      if (epoch !== chapterEpoch) return;
+      if (!Array.isArray(data?.verses) || !data.verses.length) throw new Error('empty chapter');
+      chapterCache.set(chapter, data.verses);
+    })
+    .catch(() => { if (epoch === chapterEpoch) chapterFailed.add(chapter); })
+    .finally(() => {
+      if (chapterLoads.get(chapter) === task) chapterLoads.delete(chapter);
+      if (epoch === chapterEpoch) refreshChapterReaders(chapter);
+    });
+  chapterLoads.set(chapter, task);
+  return task;
+}
+
+/** 화면에 열려 있는 같은 장의 리더(모달·모바일 카드)만 다시 그린다. 메모·스크롤은 그대로 둔다. */
+function refreshChapterReaders(chapter) {
+  if (!state.ready) return;
+  for (const box of document.querySelectorAll(`[data-chapter-reader="${chapter}"]`)) {
+    const reading = box.closest('#alarm') ? state.reading?.source : state.devotional.reading;
+    if (reading?.chapter === chapter) box.innerHTML = chapterBody(reading, chapter);
+  }
 }
 
 function checkinsOf(date) {
@@ -1917,6 +2007,10 @@ function handleUnauthorized() {
   confirmedItems.clear();
   pendingPatches.clear();
   commentCache.clear();
+  chapterCache.clear();
+  chapterLoads.clear();
+  chapterFailed.clear();
+  chapterEpoch += 1;
   clearDayStickers();
   pickerState.day = null;
   resetCommentSticker();
@@ -2166,6 +2260,13 @@ const actions = {
   amen: async () => {
     const { date } = state.reading;
     if (await checkin(date, $('readingNote').value)) $('alarm').close();
+  },
+  'chapter-retry': button => {
+    const chapter = Number(button.dataset.chapterNum);
+    if (!chapter) return;
+    chapterFailed.delete(chapter);
+    refreshChapterReaders(chapter);
+    ensureChapter(chapter);
   },
   'sound-on': async button => { if (await chime(2)) button.remove(); },
   'sound-test': async () => { if (!(await chime())) notify('브라우저가 소리를 막고 있어요. 사이트의 소리 설정을 확인해 주세요.', 5000); },

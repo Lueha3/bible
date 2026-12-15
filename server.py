@@ -263,6 +263,13 @@ def api_calendar(ctx):
     return 200, calendar_response(ctx.db)
 
 
+def api_chapter(ctx, chapter):
+    try:
+        return 200, proverbs.chapter_payload(chapter)
+    except ValueError:
+        raise NotFoundError("잠언은 1~%d장까지 있습니다." % proverbs.TOTAL_DAYS)
+
+
 def api_settings(ctx):
     return 200, {"settings": ctx.db.get_settings()}
 
@@ -358,6 +365,7 @@ ROUTES = [(method, re.compile(pattern), handler) for method, pattern, handler in
     ("DELETE", r"/api/day-stickers/([^/]+)", api_delete_day_sticker),
     ("GET", r"/api/devotional/today", api_today),
     ("GET", r"/api/devotional/calendar", api_calendar),
+    ("GET", r"/api/devotional/chapter/([0-9]{1,3})", api_chapter),
     ("GET", r"/api/devotional/settings", api_settings),
     ("PATCH", r"/api/devotional/settings", api_update_settings),
     ("POST", r"/api/devotional/checkin", api_checkin),

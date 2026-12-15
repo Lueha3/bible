@@ -31,6 +31,11 @@ def _load_readings():
         readings = json.load(f)
     if [r["day"] for r in readings] != list(range(1, TOTAL_DAYS + 1)):
         raise ValueError("proverbs_31.json은 1~31일차를 순서대로 담고 있어야 합니다.")
+    for reading in readings:
+        verses = reading.get("verses")
+        if (not isinstance(verses, list) or not verses
+                or not all(isinstance(v, str) and v.strip() for v in verses)):
+            raise ValueError("proverbs_31.json %d장에 본문(verses)이 비어 있습니다." % reading["day"])
     return readings
 
 
@@ -122,6 +127,7 @@ def today_payload(settings, target=None, now=None):
         "end_date": (cycle_start + timedelta(days=TOTAL_DAYS - 1)).isoformat(),
         "message": message,
         "reading": READINGS[info["day_number"] - 1],
+        "verse_count": len(READINGS[info["day_number"] - 1]["verses"]),
         "alarm_time": settings["alarm_time"],
         "next_alarm_at": upcoming_alarm.isoformat() if upcoming_alarm else None,
         "next_alarm_in_seconds":
@@ -152,6 +158,7 @@ def calendar_payload(settings, checkins_by_date=None, today=None):
             "summary": verse if len(verse) <= 40 else verse[:39] + "…",
             "verse": verse,
             "team_prompt": reading["team_prompt"],
+            "verse_count": len(reading["verses"]),
             "checkin_count": len(checkins),
             "checkins": checkins,
         })
@@ -162,4 +169,22 @@ def calendar_payload(settings, checkins_by_date=None, today=None):
         "cycle": info["cycle"],
         "status": info["status"],
         "days": days,
+    }
+
+
+def chapter_payload(chapter_num):
+    """잠언 한 장의 전문. 1~31 밖이면 ValueError."""
+    if isinstance(chapter_num, bool) or not isinstance(chapter_num, int) \
+            or not 1 <= chapter_num <= TOTAL_DAYS:
+        raise ValueError("잠언은 1~%d장까지 있습니다." % TOTAL_DAYS)
+    reading = READINGS[chapter_num - 1]
+    return {
+        "day": reading["day"],
+        "chapter": reading["chapter"],
+        "reference": reading["reference"],
+        "theme": reading["theme"],
+        "verse": reading["verse"],
+        "team_prompt": reading["team_prompt"],
+        "verse_count": len(reading["verses"]),
+        "verses": list(reading["verses"]),
     }

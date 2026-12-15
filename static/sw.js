@@ -1,7 +1,7 @@
 'use strict';
 // 화면 파일은 캐시에서 즉시 응답하고, 페이지를 열 때마다 백그라운드에서 전체를 새로 받아
 // 모두 성공했을 때만 한꺼번에 교체한다. API는 절대 캐시하지 않는다.
-const CACHE = 'jenfloxplan-v13';
+const CACHE = 'jenfloxplan-v14';
 const KEEP_PREFIX = 'jenfloxplan-snapshot-'; // app.js의 bootstrap 스냅샷 캐시
 // 스티커 PNG(65종)는 화면 셸과 따로, 처음 쓸 때 한 장씩 담는다(버전 폴더째 바뀌므로 셸 교체와 무관하게 유지).
 const STICKER_CACHE = 'jenfloxplan-stickers-v1';

@@ -82,6 +82,44 @@ class ProverbsTest(unittest.TestCase):
         second = proverbs.calendar_payload(settings(), today=date(2027, 1, 20))
         self.assertEqual((second["cycle"], second["start_date"]), (2, "2027-01-13"))
 
+    def test_chapter_data_has_all_915_verses(self):
+        raw = json.loads((ROOT / "data" / "proverbs_31.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["day"] for r in raw], list(range(1, 32)))
+        self.assertEqual([r["chapter"] for r in raw], list(range(1, 32)))
+        for r in raw:
+            for key in ("reference", "theme", "verse", "team_prompt"):
+                self.assertTrue(r[key].strip(), (r["day"], key))
+            self.assertTrue(r["verses"], r["day"])
+            self.assertTrue(all(isinstance(v, str) and v and v == v.strip() for v in r["verses"]), r["day"])
+        self.assertEqual(sum(len(r["verses"]) for r in raw), 915)
+        counts = [len(r["verses"]) for r in raw]
+        self.assertEqual((counts[0], counts[2], counts[30]), (33, 35, 31))
+        self.assertTrue(raw[0]["verses"][0].startswith("다윗의 아들 이스라엘 왕 솔로몬의 잠언이라"))
+
+    def test_today_has_chapter_verses_but_calendar_stays_light(self):
+        payload = self.today("2026-12-15")
+        self.assertEqual(payload["reading"]["chapter"], 3)
+        self.assertEqual(len(payload["reading"]["verses"]), 35)
+        self.assertEqual(payload["verse_count"], 35)
+        calendar = proverbs.calendar_payload(settings(), today=date(2026, 12, 15))
+        for day in calendar["days"]:
+            self.assertNotIn("verses", day)
+            self.assertEqual(day["verse_count"], len(proverbs.READINGS[day["day_number"] - 1]["verses"]))
+        self.assertLess(len(json.dumps(calendar, ensure_ascii=False)), 30000)
+
+    def test_chapter_payload(self):
+        first = proverbs.chapter_payload(1)
+        self.assertEqual(set(first), {"day", "chapter", "reference", "theme", "verse", "team_prompt",
+                                      "verse_count", "verses"})
+        self.assertEqual((first["chapter"], first["reference"], first["verse_count"]), (1, "잠언 1:7", 33))
+        self.assertEqual(len(first["verses"]), 33)
+        self.assertEqual(proverbs.chapter_payload(31)["verse_count"], 31)
+        for bad in (0, 32, -1, True, "1"):
+            with self.assertRaises(ValueError):
+                proverbs.chapter_payload(bad)
+        first["verses"].append("x")  # 돌려준 목록을 바꿔도 원본은 그대로다
+        self.assertEqual(len(proverbs.READINGS[0]["verses"]), 33)
+
     def test_kst_is_utc_plus_nine(self):
         self.assertEqual(proverbs.now_kst().utcoffset(), timedelta(hours=9))
 
@@ -473,6 +511,26 @@ class DevotionalApiTest(ServerCase):
         self.assertEqual(self.api("GET", "/api/devotional/today?date=2027-01-12")["day_number"], 31)
         self.api("GET", "/api/devotional/today?date=bad", expect=400)
         self.assertEqual(len(self.api("GET", "/api/devotional/calendar")["days"]), 31)
+
+    def test_today_and_bootstrap_include_only_todays_chapter(self):
+        today = self.api("GET", "/api/devotional/today")
+        self.assertEqual((len(today["reading"]["verses"]), today["verse_count"]), (33, 33))
+        boot = self.api("GET", "/api/bootstrap")
+        self.assertEqual(len(boot["devotional"]["reading"]["verses"]), 33)
+        self.assertFalse(any("verses" in day for day in boot["calendar"]["days"]))
+        self.assertEqual(sum(day["verse_count"] for day in boot["calendar"]["days"]), 915)
+
+    def test_chapter_endpoint(self):
+        first = self.api("GET", "/api/devotional/chapter/1")
+        self.assertEqual((first["chapter"], first["verse_count"], len(first["verses"])), (1, 33, 33))
+        last = self.api("GET", "/api/devotional/chapter/31")
+        self.assertEqual((last["chapter"], last["theme"], len(last["verses"])), (31, proverbs.READINGS[30]["theme"], 31))
+        for path in ("/api/devotional/chapter/0", "/api/devotional/chapter/32", "/api/devotional/chapter/999",
+                     "/api/devotional/chapter/x", "/api/devotional/chapter/", "/api/devotional/chapter/1/2"):
+            with self.subTest(path=path):
+                self.assertEqual(self.raw("GET", path)[0], 404)
+        self.assertEqual(self.raw("POST", "/api/devotional/chapter/1", b"{}",
+                                  {"Content-Type": "application/json"})[0], 405)
 
     def test_checkin(self):
         url = "/api/devotional/checkin"
@@ -1306,6 +1364,17 @@ class AccessGateTest(ServerCase):
         self.enable()
         for path in ("/", "/app.js", "/robots.txt", "/healthz", "/stickers.js", "/stickers/v1/cat-01.png"):
             self.assertEqual(self.raw("GET", path)[0], 200, path)
+
+    def test_chapter_requires_access(self):
+        self.enable()
+        status, body, _ = self.raw("GET", "/api/devotional/chapter/1")
+        self.assertEqual(status, 401)
+        self.assertNotIn("verses", json.loads(body))
+        pair = self.cookie_from(self.login()[2])
+        status, body, _ = self.raw("GET", "/api/devotional/chapter/1", headers={"Cookie": pair})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(body)["verses"]), 33)
+        self.assertEqual(self.raw("GET", "/api/devotional/chapter/32", headers={"Cookie": pair})[0], 404)
 
     def test_day_stickers_require_access(self):
         self.enable()
