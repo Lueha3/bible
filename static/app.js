@@ -155,27 +155,46 @@ const itemDates = item => `${isRange(item) ? `${shortDate(item.start_date)}~` : 
 const feedTime = item => `${isRange(item) ? `${itemDates(item)} · ` : ''}${item.due_time}`;
 const rangeLabel = item => `${shortDate(item.start_date)} ~ ${shortDate(item.due_date)}`;
 
-/**
- * 선택한 날짜에 걸친 기간 일정들의 합집합 구간. 모든 구간이 선택일을 포함하므로
- * 합집합은 항상 하나로 이어진 구간이다. 기간 일정이 없으면 null(밴드 숨김).
- */
-function selectedSpan(items) {
-  const key = state.selectedDate;
-  const covering = items.filter(i => isRange(i) && itemCoversDate(i, key));
-  if (!covering.length) return null;
-  let start = covering[0].start_date;
-  let end = covering[0].due_date;
-  for (const i of covering) {
-    if (i.start_date < start) start = i.start_date;
-    if (i.due_date > end) end = i.due_date;
-  }
-  return { start, end };
-}
+/** 주 단위 기간 막대가 그리는 최대 레인 수(그 아래 레인은 숨기고 +N으로 센다). */
+const RANGE_LANES = 3;
 
-function rangeClasses(span, key) {
-  if (!span || key < span.start || key > span.end) return '';
-  return `in-range${key === span.start ? ' range-start' : ''}${key === span.end ? ' range-end' : ''}`;
+/**
+ * 일요일 weekStart부터 7일 동안의 기간 일정 막대 배치(모바일 월간·주간, 데스크톱 월간 공용 순수 계산).
+ * 실제 시작일 ↑ → 실제 종료일 ↓ → id ↑ 순서로, 앞 구간이 끝난(laneEnd < 시작) 가장 낮은 레인에 넣는다.
+ * 레인은 그 주 안에서 구간이 끝날 때까지 고정되고, 다음 주는 새로 계산한다.
+ */
+function rangeWeek(items, weekStart) {
+  const weekEnd = addDays(weekStart, 6);
+  const laneEnds = [];
+  const segments = items
+    .filter(i => isRange(i) && i.start_date <= weekEnd && i.due_date >= weekStart)
+    .sort((a, b) => a.start_date.localeCompare(b.start_date) || b.due_date.localeCompare(a.due_date) || a.id - b.id)
+    .map(item => {
+      const start = item.start_date > weekStart ? item.start_date : weekStart;
+      const end = item.due_date < weekEnd ? item.due_date : weekEnd;
+      let lane = laneEnds.findIndex(laneEnd => laneEnd < start);
+      if (lane < 0) lane = laneEnds.length;
+      laneEnds[lane] = end;
+      return {
+        item, lane, start, end,
+        from: dayDiff(start, weekStart), to: dayDiff(end, weekStart),
+        head: item.start_date >= weekStart, tail: item.due_date <= weekEnd, // 실제 시작·종료가 이 주 안
+      };
+    });
+  return { segments, lanes: laneEnds.length, shown: Math.min(RANGE_LANES, laneEnds.length) };
 }
+const segmentsOn = (week, key) => week.segments.filter(s => s.start <= key && key <= s.end);
+
+// 기간 일정 막대 색: 담당자 아바타 잉크 기준(포인트·배경·글자). 기본 3색은 채도를 올린 포인트를 쓴다.
+const rangeAccents = { '#395835': '#57965A', '#655177': '#926AC1', '#436172': '#508AC5' };
+const NEUTRAL_RANGE = { accent: '#9298A1', tint: '#ECEEF1', ink: '#555C66' };
+function rangeTone(item) {
+  const color = member(item.assignee_id)?.avatar_color;
+  if (!/^#[0-9a-f]{6}$/i.test(color ?? '')) return NEUTRAL_RANGE;
+  const ink = color.toUpperCase();
+  return { accent: rangeAccents[ink] || ink, tint: avatarTint(ink), ink };
+}
+const rangeStyle = item => { const t = rangeTone(item); return `--range-accent:${t.accent};--range-tint:${t.tint};--range-ink:${t.ink}`; };
 
 /**
  * 시작일·마감일 중 하나를 바꿀 때 보낼 단일 PATCH. 순서가 뒤집히면 다른 쪽도 같은 날로 맞춘다.
@@ -406,11 +425,16 @@ function countdown(date) {
   return n === 0 ? 'D-Day' : n > 0 ? `D-${n}` : `D+${-n} 지연`;
 }
 
+/** 아바타 잉크(#RRGGBB 대문자)의 바탕색: 팔레트 짝, 없으면 흰색 84% 혼합. */
+function avatarTint(ink) {
+  const mix = i => Math.round(255 - (255 - parseInt(ink.slice(i, i + 2), 16)) * 0.16).toString(16).padStart(2, '0');
+  return palette[ink] || `#${mix(1)}${mix(3)}${mix(5)}`;
+}
+
 function avatar(person) {
   const name = person?.name ?? person?.member_name ?? '미지정';
   const ink = /^#[0-9a-f]{6}$/i.test(person?.avatar_color) ? person.avatar_color.toUpperCase() : '#59665D';
-  const mix = i => Math.round(255 - (255 - parseInt(ink.slice(i, i + 2), 16)) * 0.16).toString(16).padStart(2, '0');
-  const background = palette[ink] || `#${mix(1)}${mix(3)}${mix(5)}`;
+  const background = avatarTint(ink);
   const initial = person ? [...name][0] : '–';
   return `<span class="avatar" style="--av-ink:${ink};--av-bg:${background}" title="${esc(name)}" role="img" aria-label="${esc(name)}">${esc(initial)}</span>`;
 }
@@ -599,7 +623,6 @@ function peopleStrip() {
 
 function mobileCalendarView(list) {
   const sorted = list.slice().sort(dueOrder);
-  const span = selectedSpan(sorted);
   const now = today();
   const selected = state.selectedDate;
   const week = state.calWeek;
@@ -614,17 +637,36 @@ function mobileCalendarView(list) {
     start = addDays(first.toISOString().slice(0, 10), -first.getUTCDay());
     length = Math.ceil((first.getUTCDay() + last) / 7) * 7;
   }
+  const weeks = Array.from({ length: length / 7 }, (_, w) => rangeWeek(sorted, addDays(start, w * 7)));
   const cells = Array.from({ length }, (_, n) => {
     const key = addDays(start, n);
     const date = utc(key);
+    const rangeWeekData = weeks[Math.floor(n / 7)];
+    const L = rangeWeekData.shown;
     const items = sorted.filter(i => itemCoversDate(i, key));
     const done = items.filter(i => !isOpen(i)).length;
-    const shown = items.length > 3 ? items.slice(0, 2) : items;
-    const marks = shown.map(i => (isOpen(i) ? `<i class="dot ${i.category}"></i>` : `<span class="m-tick ${i.category}">${icon('check')}</span>`)).join('')
-      + (items.length > 3 ? `<span class="m-more">+${items.length - 2}</span>` : '');
+    const covering = segmentsOn(rangeWeekData, key);
+    const lanes = L ? `<span class="m-range-lanes" aria-hidden="true">${Array.from({ length: L }, (_, lane) => {
+      const s = covering.find(x => x.lane === lane);
+      if (!s) return '<i class="m-lane"></i>';
+      const edge = `${s.head && s.start === key ? ' head' : ''}${s.tail && s.end === key ? ' tail' : ''}`;
+      return `<i class="m-lane m-bar${edge}${isOpen(s.item) ? '' : ' done'}" style="${rangeStyle(s.item)}"></i>`;
+    }).join('')}</span>` : '';
+    // 점·체크는 단일 일정만. 숨은 기간 일정이 있거나 단일이 4건 이상이면 2개 + "+N".
+    const singles = items.filter(i => !isRange(i));
+    const hidden = covering.filter(s => s.lane >= RANGE_LANES).length;
+    const crowded = hidden > 0 || singles.length > 3;
+    const shown = crowded ? singles.slice(0, 2) : singles;
+    const extra = hidden + singles.length - shown.length;
+    const mark = i => (isOpen(i) ? `<i class="dot ${i.category}"></i>` : `<span class="m-tick ${i.category}">${icon('check')}</span>`);
+    // 355px 이하에서 +10 이상이면 점을 하나로 줄인다(넓은 화면용·좁은 화면용 +N을 함께 두고 CSS가 고른다).
+    const tight = shown.length === 2 && extra >= 10;
+    const marks = shown.map(mark).join('')
+      + (extra ? `<span class="m-more${tight ? ' m-wide' : ''}">+${extra}</span>` : '')
+      + (tight ? `<span class="m-more m-narrow">+${extra + 1}</span>` : '');
     const dow = date.getUTCDay();
-    const classes = ['m-day', rangeClasses(span, key), date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
-    return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}, 일정 ${items.length}건, 완료 ${done}건"><span class="m-num">${date.getUTCDate()}</span><span class="m-marks" aria-hidden="true">${marks}</span></button>`;
+    const classes = ['m-day', L ? `lanes-${L}` : '', date.getUTCMonth() !== state.month ? 'outside' : '', dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''].filter(Boolean).join(' ');
+    return `<button class="${classes}" data-select-date="${key}" aria-pressed="${key === selected}" ${key === now ? 'aria-current="date"' : ''} aria-label="${dayLabel(key)}, 일정 ${items.length}건, 완료 ${done}건"><span class="m-num">${date.getUTCDate()}</span>${lanes}<span class="m-marks${tight ? ' m-tight' : ''}" aria-hidden="true">${marks}</span></button>`;
   }).join('');
   const step = week ? 'week' : 'month';
   const nav = n => `<button class="iconbtn m-nav" data-${step}="${n}" aria-label="${n < 0 ? '이전' : '다음'} ${week ? '주' : '달'}">${icon(n < 0 ? 'left' : 'right')}</button>`;
@@ -761,29 +803,49 @@ function calendarView(list) {
   const first = new Date(Date.UTC(state.year, state.month, 1)).getUTCDay();
   const last = new Date(Date.UTC(state.year, state.month + 1, 0)).getUTCDate();
   const sorted = list.slice().sort(dueOrder);
-  const span = selectedSpan(sorted);
   const now = today();
-  const cells = Array.from({ length: Math.ceil((first + last) / 7) * 7 }, (_, n) => {
-    const date = new Date(Date.UTC(state.year, state.month, n - first + 1));
-    const key = date.toISOString().slice(0, 10);
-    const selected = key === state.selectedDate;
-    const items = sorted.filter(i => itemCoversDate(i, key));
-    const chips = items.slice(0, 3).map(i => {
-      const range = isRange(i);
-      const dates = range ? `${i.start_date} ~ ${i.due_date}` : key;
-      const label = esc(`${dates} · ${i.due_time} · ${categories[i.category]} · ${i.title}`);
-      // 기간 일정은 마감일에만 마감 시각을, 시작일·중간 날짜에는 끝나는 날(~12.20)을 보여 준다.
-      const time = range && key !== i.due_date ? `~${shortDate(i.due_date)}` : i.due_time;
-      return `<button class="calchip ${i.category} ${i.status}" data-item="${i.id}" data-slot="calendar" data-calendar-date="${key}" title="${label}" aria-label="${label}">${i.status === 'done' ? '<span class="caldone">✓</span>' : ''}<span class="caltime">${esc(time)}</span><span class="caltext">${esc(i.title)}</span></button>`;
+  const gridStart = addDays(`${state.year}-${pad(state.month + 1)}-01`, -first);
+  const weeks = Array.from({ length: Math.ceil((first + last) / 7) }, (_, w) => {
+    const weekStart = addDays(gridStart, w * 7);
+    const week = rangeWeek(sorted, weekStart);
+    const L = week.shown;
+    const limit = Math.max(1, 3 - L);
+    const cells = Array.from({ length: 7 }, (_, d) => {
+      const key = addDays(weekStart, d);
+      const date = utc(key);
+      const selected = key === state.selectedDate;
+      const covering = segmentsOn(week, key);
+      // 막대 위치에 겹쳐 놓는 투명 버튼(실제 클릭·포커스 담당). 빈 레인은 같은 높이의 빈 칸.
+      const slots = L ? `<div class="cal-range-slots">${Array.from({ length: L }, (_, lane) => {
+        const s = covering.find(x => x.lane === lane);
+        if (!s) return '<span class="cal-range-slot"></span>';
+        const i = s.item;
+        const label = esc(`${member(i.assignee_id)?.name ?? '미지정'} · ${i.title} · ${i.start_date} ~ ${i.due_date} · 마감 ${i.due_time}${i.status === 'done' ? ' · 완료' : ''}`);
+        const edge = `${s.head && s.start === key ? ' head' : ''}${s.tail && s.end === key ? ' tail' : ''}`;
+        return `<button class="cal-range-slot${edge}" data-item="${i.id}" data-slot="calendar" data-calendar-date="${key}" title="${label}" aria-label="${label}"></button>`;
+      }).join('')}</div>` : '';
+      const singles = sorted.filter(i => !isRange(i) && i.due_date === key);
+      const chips = singles.slice(0, limit).map(i => {
+        const label = esc(`${key} · ${i.due_time} · ${categories[i.category]} · ${i.title}`);
+        return `<button class="calchip ${i.category} ${i.status}" data-item="${i.id}" data-slot="calendar" data-calendar-date="${key}" title="${label}" aria-label="${label}">${i.status === 'done' ? '<span class="caldone">✓</span>' : ''}<span class="caltime">${esc(i.due_time)}</span><span class="caltext">${esc(i.title)}</span></button>`;
+      }).join('');
+      const hidden = covering.filter(s => s.lane >= RANGE_LANES).length + Math.max(0, singles.length - limit);
+      const more = hidden ? `<button class="calmore" data-select-date="${key}" data-slot="more">+${hidden}개 더보기</button>` : '';
+      return `<div class="daycell ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${key}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${slots}${chips}${more}</div>`;
     }).join('');
-    const more = items.length > 3 ? `<button class="calmore" data-select-date="${key}" data-slot="more">+${items.length - 3}개 더보기</button>` : '';
-    return `<div class="daycell ${rangeClasses(span, key)} ${key === now ? 'today' : ''} ${selected ? 'selected' : ''} ${date.getUTCMonth() !== state.month ? 'outside' : ''}"><button class="daynum" data-select-date="${key}" aria-label="${key}" aria-pressed="${selected}" ${key === now ? 'aria-current="date"' : ''}>${date.getUTCDate()}</button>${chips}${more}</div>`;
+    // 보이는 막대: 주 단위 7열 오버레이. 클릭은 위 투명 버튼이 받는다.
+    const bars = week.segments.filter(s => s.lane < RANGE_LANES).map(s => {
+      const i = s.item;
+      const cls = ['cal-range-bar', s.head ? 'head' : 'cont-left', s.tail ? 'tail' : 'cont-right', s.to === s.from ? 'short' : '', i.status === 'done' ? 'done' : ''].filter(Boolean).join(' ');
+      return `<div class="${cls}" style="grid-column:${s.from + 1} / ${s.to + 2};grid-row:${s.lane + 1};${rangeStyle(i)}"><span class="cal-range-title">${i.status === 'done' ? '<span class="caldone">✓</span>' : ''}<span class="cal-range-text">${esc(i.title)}</span></span><span class="cal-range-dates">${shortDate(i.start_date)}~${shortDate(i.due_date)}</span></div>`;
+    }).join('');
+    return `<div class="cal-week">${cells}${bars ? `<div class="cal-range-layer" aria-hidden="true">${bars}</div>` : ''}</div>`;
   }).join('');
   const active = state.category || state.query || state.project || state.assignee;
   return `<div class="calendar-split"><section class="calendar-main" aria-labelledby="viewTitle"><div class="calendar-tools">
  <h1 id="viewTitle">${state.year}년 ${state.month + 1}월</h1><div class="flex month-nav"><button class="iconbtn" data-month="-1" aria-label="이전 달">${icon('left')}</button><button class="btn" data-action="today">오늘</button><button class="iconbtn" data-month="1" aria-label="다음 달">${icon('right')}</button></div>
  <div class="filters">${filterControls()}${active ? '<button class="btn" data-action="reset">초기화</button>' : ''}</div>${cutoffPill('tools')}
- </div><div class="month">${Array.from(WEEKDAYS, x => `<div class="weekday">${x}</div>`).join('')}${cells}</div>${categoryLegend()}</section>
+ </div><div class="month">${Array.from(WEEKDAYS, x => `<div class="weekday">${x}</div>`).join('')}${weeks}</div>${categoryLegend()}</section>
  <aside class="day-feed" aria-labelledby="feedDate" tabindex="-1">${calendarFeed(sorted.filter(i => itemCoversDate(i, state.selectedDate)))}</aside></div>`;
 }
 
